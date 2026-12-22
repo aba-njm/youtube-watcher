@@ -19,6 +19,29 @@ def parse_entity(val):
         return int(val_str)
     return val_str
 
+def extract_youtube_ids(text):
+    """استخراج معرّفات فيديوهات يوتيوب من الروابط المختلفة أو المعرّفات المباشرة"""
+    ids = []
+    seen = set()
+
+    # 1. استخراج المعرّف من روابط يوتيوب (watch, youtu.be, shorts, live, embed)
+    url_pattern = r'(?:youtube\.com/watch\?(?:[^&\s]*&)*v=|youtu\.be/|youtube\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})'
+    for match in re.findall(url_pattern, text):
+        if match not in seen:
+            seen.add(match)
+            ids.append(match)
+
+    # 2. دعم لصق الـ ID مباشرة (في سطر مستقل أو بعد كلمة تجاهل مباشرة)
+    for line in text.splitlines():
+        clean_line = line.strip()
+        if clean_line.startswith("تجاهل"):
+            clean_line = clean_line[len("تجاهل"):].lstrip(" :-\t")
+        if re.fullmatch(r'[A-Za-z0-9_-]{11}', clean_line) and clean_line not in seen:
+            seen.add(clean_line)
+            ids.append(clean_line)
+
+    return ids
+
 # --- جلب البيانات من البيئة ---
 api_id = int(os.environ.get('API_ID', 0))
 api_hash = os.environ.get('API_HASH', 'hash')
@@ -179,7 +202,37 @@ async def main():
     quota_exceeded = False
     quota_stopped_at = ""
 
-    # 🔘 استقبال أمر "عدل التاريخ الان" من الحساب الثاني فقط
+    # 🚫 فحص أوامر "تجاهل" المرسلة من الحساب الثاني أثناء توقف السكربت (قبل بدء الفحص)
+    try:
+        startup_ignored_ids = []
+        async for msg in client.iter_messages(second_account_chat, limit=50):
+            if msg.out:
+                continue
+            txt = (msg.raw_text or "").strip()
+            if txt.startswith("تجاهل"):
+                for vid in extract_youtube_ids(txt):
+                    if vid not in downloaded:
+                        save_to_history(vid)
+                        downloaded.add(vid)
+                        startup_ignored_ids.append(vid)
+
+        if startup_ignored_ids:
+            print(f"🚫 [تجاهل يدوي عند البدء] تم استبعاد {len(startup_ignored_ids)} فيديو وإضافتها للسجل كناجحة.")
+            pushed = await push_history_to_github_async(trigger_label="تجاهل يدوي (عند البدء)", notify_empty=False)
+            if pushed:
+                downloaded.update(get_downloaded_links())
+                push_state["videos_since_last_push"] = 0
+            ids_preview = "\n".join(f"• <code>{vid}</code>" for vid in startup_ignored_ids[:20])
+            more_note = f"\n... و <code>{len(startup_ignored_ids) - 20}</code> أخرى." if len(startup_ignored_ids) > 20 else ""
+            await send_safe_message(
+                second_account,
+                f"🚫 <b>تم تنفيذ أوامر التجاهل اليدوي بنجاح:</b>\n"
+                f"تمت إضافة <code>{len(startup_ignored_ids)}</code> فيديو إلى <code>history.txt</code> ولن تُعاد مجدداً:\n{ids_preview}{more_note}"
+            )
+    except Exception as ignore_scan_err:
+        print(f"⚠️ تنبيه أثناء فحص أوامر التجاهل عند البدء: {ignore_scan_err}")
+
+    # 🔘 استقبال أوامر الحساب الثاني ("عدل التاريخ الان" و "تجاهل") بشكل فوري
     async def handle_second_account_command(event):
         msg_text = (event.raw_text or "").strip()
         if "عدل التاريخ الان" in msg_text:
@@ -188,6 +241,35 @@ async def main():
             if pushed:
                 downloaded.update(get_downloaded_links())
                 push_state["videos_since_last_push"] = 0
+        elif msg_text.startswith("تجاهل"):
+            extracted = extract_youtube_ids(msg_text)
+            if not extracted:
+                await send_safe_message(second_account, "⚠️ <b>أمر تجاهل:</b> لم يتم العثور على روابط يوتيوب صالحة في رسالتك.")
+                return
+
+            newly_ignored = []
+            for vid in extracted:
+                if vid not in downloaded:
+                    save_to_history(vid)
+                    downloaded.add(vid)
+                    newly_ignored.append(vid)
+
+            if not newly_ignored:
+                await send_safe_message(second_account, "ℹ️ <b>أمر تجاهل:</b> جميع الفيديوهات المرسلة موجودة مسبقاً في السجل.")
+                return
+
+            print(f"🚫 [تجاهل يدوي فوري] تم استبعاد {len(newly_ignored)} فيديو وإضافتها للسجل.")
+            pushed = await push_history_to_github_async(trigger_label="تجاهل يدوي فوري", notify_empty=False)
+            if pushed:
+                downloaded.update(get_downloaded_links())
+                push_state["videos_since_last_push"] = 0
+            ids_preview = "\n".join(f"• <code>{vid}</code>" for vid in newly_ignored[:20])
+            more_note = f"\n... و <code>{len(newly_ignored) - 20}</code> أخرى." if len(newly_ignored) > 20 else ""
+            await send_safe_message(
+                second_account,
+                f"🚫 <b>تم التجاهل الفوري بنجاح:</b>\n"
+                f"تمت إضافة <code>{len(newly_ignored)}</code> فيديو إلى <code>history.txt</code> ولن تُعاد مجدداً:\n{ids_preview}{more_note}"
+            )
 
     client.add_event_handler(
         handle_second_account_command,
