@@ -5,6 +5,7 @@ import time
 import re  # مكتبة الريجكس لاستخراج الأرقام الصافية وتجاوز الإيموجيات
 import urllib.request
 import urllib.error
+import urllib.parse
 import subprocess  # لتنفيذ أوامر git المباشرة داخل GitHub Actions
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -19,6 +20,58 @@ def parse_entity(val):
         return int(val_str)
     return val_str
 
+def extract_channel_id_from_line(channel_line):
+    """استخراج معرّف القناة من سطر في channels.txt بنفس المنطق الأصلي"""
+    channel_id_match = re.search(r'channel_id=([A-Za-z0-9_-]+)', channel_line)
+    if channel_id_match:
+        return channel_id_match.group(1)
+    channel_id_direct = re.search(r'channel/(UC[A-Za-z0-9_-]+)', channel_line)
+    if channel_id_direct:
+        return channel_id_direct.group(1)
+    return channel_line.strip()
+
+def format_channel_link(channel_line, channel_id):
+    """تنسيق القناة الفاشلة كرابط يوتيوب قابل للفتح مباشرة"""
+    if channel_id and channel_id.startswith('UC'):
+        return f"https://www.youtube.com/channel/{channel_id}"
+    if channel_line.startswith(('http://', 'https://')):
+        return channel_line
+    return f"<code>{channel_line}</code>"
+
+def format_new_channel_line(channel_id, existing_lines):
+    """تنسيق القناة الجديدة تلقائياً بنفس صيغة باقي الروابط الموجودة في channels.txt"""
+    for line in existing_lines:
+        clean = line.strip()
+        if not clean:
+            continue
+        m_param = re.match(r'^(.*channel_id=)(UC[A-Za-z0-9_-]+)(.*)$', clean)
+        if m_param:
+            return f"{m_param.group(1)}{channel_id}{m_param.group(3)}"
+        m_path = re.match(r'^(.*channel/)(UC[A-Za-z0-9_-]+)(.*)$', clean)
+        if m_path:
+            return f"{m_path.group(1)}{channel_id}{m_path.group(3)}"
+        if re.fullmatch(r'UC[A-Za-z0-9_-]+', clean):
+            return channel_id
+    return f"https://www.youtube.com/channel/{channel_id}"
+
+def is_script_reply(text):
+    """تمييز رسائل وتقارير السكربت التلقائية حتى لا يعيد تنفيذها كأوامر من الحساب الأول"""
+    if not text:
+        return False
+    return text.startswith(("🚫", "♻️", "ℹ️", "⚠️", "✅", "🗑️", "➕", "📊", "❌"))
+
+def is_unignore_command(text):
+    """التحقق مما إذا كانت الرسالة أمر إلغاء تجاهل / حذف من السجل"""
+    return text.startswith(("إلغاء التجاهل", "الغاء التجاهل", "إلغاء تجاهل", "الغاء تجاهل", "حذف من السجل"))
+
+def is_add_channel_command(text):
+    """التحقق مما إذا كانت الرسالة أمر إضافة قناة"""
+    return text.startswith(("إضافة قنوات", "اضافة قنوات", "إضافة قناة", "اضافة قناة", "أضف قنوات", "اضف قنوات", "أضف قناة", "اضف قناة"))
+
+def is_remove_channel_command(text):
+    """التحقق مما إذا كانت الرسالة أمر حذف قناة"""
+    return text.startswith(("حذف قنوات", "حذف قناة", "إزالة قنوات", "ازالة قنوات", "إزالة قناة", "ازالة قناة", "مسح قنوات", "مسح قناة"))
+
 def extract_youtube_ids(text):
     """استخراج معرّفات فيديوهات يوتيوب من الروابط المختلفة أو المعرّفات المباشرة"""
     ids = []
@@ -31,16 +84,156 @@ def extract_youtube_ids(text):
             seen.add(match)
             ids.append(match)
 
-    # 2. دعم لصق الـ ID مباشرة (في سطر مستقل أو بعد كلمة تجاهل مباشرة)
+    # 2. دعم لصق الـ ID مباشرة (في سطر مستقل أو بعد الأمر مباشرة)
+    cmd_prefixes = ("إلغاء التجاهل", "الغاء التجاهل", "إلغاء تجاهل", "الغاء تجاهل", "حذف من السجل", "تجاهل")
     for line in text.splitlines():
         clean_line = line.strip()
-        if clean_line.startswith("تجاهل"):
-            clean_line = clean_line[len("تجاهل"):].lstrip(" :-\t")
+        for prefix in cmd_prefixes:
+            if clean_line.startswith(prefix):
+                clean_line = clean_line[len(prefix):].lstrip(" :-\t")
+                break
         if re.fullmatch(r'[A-Za-z0-9_-]{11}', clean_line) and clean_line not in seen:
             seen.add(clean_line)
             ids.append(clean_line)
 
     return ids
+
+def extract_channel_inputs(text):
+    """استخراج روابط القنوات أو اليوزرات (@handle) أو معرّفات UC من رسالة الأمر"""
+    cmd_prefixes = (
+        "إضافة قنوات", "اضافة قنوات", "إضافة قناة", "اضافة قناة",
+        "أضف قنوات", "اضف قنوات", "أضف قناة", "اضف قناة",
+        "حذف قنوات", "حذف قناة", "إزالة قنوات", "ازالة قنوات",
+        "إزالة قناة", "ازالة قناة", "مسح قنوات", "مسح قناة"
+    )
+    cleaned_lines = []
+    for i, line in enumerate(text.splitlines()):
+        s = line.strip()
+        if i == 0:
+            for prefix in cmd_prefixes:
+                if s.startswith(prefix):
+                    s = s[len(prefix):].lstrip(" :-\t")
+                    break
+        if s:
+            cleaned_lines.append(s)
+
+    cleaned_text = "\n".join(cleaned_lines)
+    inputs = []
+    seen = set()
+
+    for token in re.split(r'\s+', cleaned_text):
+        tok = token.strip().strip('<>()[]{}"\'،,')
+        if not tok:
+            continue
+        is_yt_url = ('youtube.com' in tok.lower() or 'youtu.be' in tok.lower())
+        is_handle = tok.startswith('@') and len(tok) > 1
+        is_uc_id = bool(re.fullmatch(r'UC[A-Za-z0-9_-]{15,}', tok))
+        if (is_yt_url or is_handle or is_uc_id) and tok not in seen:
+            seen.add(tok)
+            inputs.append(tok)
+
+    return inputs
+
+def _resolve_channel_id_sync(raw_input, api_key):
+    """تحويل رابط القناة أو اليوزر (@handle / /c/ / /user/) إلى معرّف UC تلقائياً"""
+    cleaned = raw_input.strip().rstrip('/')
+
+    # 1. إذا كان الرابط يحتوي مسبقاً على معرّف UC
+    m_param = re.search(r'channel_id=(UC[A-Za-z0-9_-]+)', cleaned)
+    if m_param:
+        return m_param.group(1), ""
+    m_path = re.search(r'channel/(UC[A-Za-z0-9_-]+)', cleaned)
+    if m_path:
+        return m_path.group(1), ""
+    if re.fullmatch(r'UC[A-Za-z0-9_-]{15,}', cleaned):
+        return cleaned, ""
+
+    # 2. محاولة التحويل عبر YouTube API إذا كان يوزر (@handle)
+    handle = None
+    if cleaned.startswith('@'):
+        handle = cleaned[1:]
+    else:
+        m_handle = re.search(r'youtube\.com/@([^/?&#\s]+)', cleaned, re.IGNORECASE)
+        if m_handle:
+            handle = m_handle.group(1)
+
+    if handle and api_key:
+        try:
+            handle_unquoted = urllib.parse.unquote(handle).lstrip('@')
+            encoded_handle = urllib.parse.quote(handle_unquoted, safe='')
+            api_url = f"https://www.googleapis.com/youtube/v3/channels?part=id,snippet&forHandle={encoded_handle}&key={api_key}"
+            req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
+            data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode('utf-8'))
+            items = data.get('items', [])
+            if items:
+                return items[0].get('id'), items[0].get('snippet', {}).get('title', '')
+        except Exception:
+            pass
+
+    # 3. محاولة التحويل عبر YouTube API للروابط القديمة (/user/...)
+    m_user = re.search(r'youtube\.com/user/([^/?&#\s]+)', cleaned, re.IGNORECASE)
+    if m_user and api_key:
+        try:
+            user_unquoted = urllib.parse.unquote(m_user.group(1))
+            encoded_user = urllib.parse.quote(user_unquoted, safe='')
+            api_url = f"https://www.googleapis.com/youtube/v3/channels?part=id,snippet&forUsername={encoded_user}&key={api_key}"
+            req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
+            data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode('utf-8'))
+            items = data.get('items', [])
+            if items:
+                return items[0].get('id'), items[0].get('snippet', {}).get('title', '')
+        except Exception:
+            pass
+
+    # 4. طريقة احتياطية بجلب صفحة القناة مباشرة (تدعم /c/ واليوزرات حتى عند نفاد حصة API)
+    try:
+        if cleaned.startswith('@'):
+            page_url = f"https://www.youtube.com/{cleaned}"
+        elif cleaned.startswith(('http://', 'https://')):
+            page_url = cleaned
+        else:
+            page_url = f"https://{cleaned}"
+
+        parsed = urllib.parse.urlsplit(page_url)
+        safe_path = urllib.parse.quote(urllib.parse.unquote(parsed.path), safe='/@%+~:-._')
+        safe_query = urllib.parse.quote(urllib.parse.unquote(parsed.query), safe='=&%+~:-._')
+        safe_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, ''))
+
+        req = urllib.request.Request(
+            safe_url,
+            headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Cookie': 'CONSENT=YES+cb'
+            }
+        )
+        html_text = urllib.request.urlopen(req, timeout=15).read().decode('utf-8', errors='ignore')
+
+        id_patterns = [
+            r'<link\s+rel="canonical"\s+href="https://www\.youtube\.com/channel/(UC[A-Za-z0-9_-]{22})"',
+            r'"externalId"\s*:\s*"(UC[A-Za-z0-9_-]{22})"',
+            r'"channelId"\s*:\s*"(UC[A-Za-z0-9_-]{22})"',
+            r'"browseId"\s*:\s*"(UC[A-Za-z0-9_-]{22})"',
+        ]
+        found_id = None
+        for pat in id_patterns:
+            m = re.search(pat, html_text)
+            if m:
+                found_id = m.group(1)
+                break
+
+        if found_id:
+            title_match = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html_text)
+            title = title_match.group(1) if title_match else ""
+            return found_id, title
+    except Exception:
+        pass
+
+    return None, ""
+
+async def resolve_channel_id_async(raw_input, api_key):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _resolve_channel_id_sync, raw_input, api_key)
 
 # --- جلب البيانات من البيئة ---
 api_id = int(os.environ.get('API_ID', 0))
@@ -54,6 +247,10 @@ second_account = parse_entity(os.environ.get('SECOND_ACCOUNT', ''))
 # ----------------------------------------------------------------------
 client = TelegramClient(StringSession(session_string), api_id, api_hash)
 git_push_lock = asyncio.Lock()
+removed_history_ids = set()  # معرّفات فيديوهات محذوفة يدوياً لضمان عدم عودتها أثناء الدمج مع GitHub
+pending_removed_channel_ids = set()  # معرّفات قنوات محذوفة يدوياً بانتظار المزامنة مع GitHub
+session_removed_channel_ids = set()  # معرّفات قنوات محذوفة خلال الدورة الحالية لتخطيها فوراً
+script_sent_msg_ids = set()  # معرّفات الرسائل التي أرسلها السكربت نفسه لتفادي التقاطها كأوامر
 
 def get_downloaded_links():
     """جلب الروابط المحملة سلفاً بدون تكرار"""
@@ -72,16 +269,42 @@ def clean_and_sort_history():
 
 def save_to_history(video_id):
     """إضافة فيديو جديد بنهاية الملف مباشرة لتخفيف الضغط على القرص (الفرز يتم عند البداية وعند الرفع)"""
+    removed_history_ids.discard(video_id)
     with open('history.txt', 'a', encoding='utf-8') as f:
         f.write(video_id + '\n')
 
-async def send_safe_message(entity, text, parse_mode='html'):
+def remove_from_history(video_ids):
+    """حذف معرّفات محددة من السجل المحلي history.txt"""
+    to_remove = set(video_ids)
+    downloaded_set = get_downloaded_links() - to_remove
+    sorted_links = sorted(list(downloaded_set))
+    with open('history.txt', 'w', encoding='utf-8') as f:
+        for link in sorted_links:
+            f.write(link + '\n')
+    return downloaded_set
+
+def read_channels_file():
+    """قراءة سطور channels.txt"""
+    if not os.path.exists('channels.txt'): return []
+    with open('channels.txt', 'r', encoding='utf-8') as f:
+        return [line.strip() for line in f if line.strip()]
+
+def write_channels_file(lines):
+    """كتابة سطور channels.txt"""
+    with open('channels.txt', 'w', encoding='utf-8') as f:
+        for line in lines:
+            if line.strip():
+                f.write(line.strip() + '\n')
+
+async def send_safe_message(entity, text, parse_mode='html', reply_to=None):
     """دالة مساعدة لإرسال الرسائل وتفادي انهيار السكربت عند خطأ الصلاحيات"""
     if not entity:
         print("⚠️ لم يتم تحديد المستلم للإرسال.")
         return False
     try:
-        await client.send_message(entity, text, parse_mode=parse_mode)
+        sent = await client.send_message(entity, text, parse_mode=parse_mode, reply_to=reply_to)
+        if sent and getattr(sent, 'id', None):
+            script_sent_msg_ids.add(sent.id)
         return True
     except RPCError as e:
         print(f"❌ خطأ تلغرام أثناء الإرسال إلى {entity}: {e}")
@@ -89,8 +312,9 @@ async def send_safe_message(entity, text, parse_mode='html'):
         print(f"❌ خطأ غير متوقع أثناء الإرسال إلى {entity}: {e}")
     return False
 
-async def push_history_to_github_async(trigger_label="تعديل السجل", notify_empty=True):
+async def push_history_to_github_async(trigger_label="تعديل السجل", notify_empty=True, notify_entity=None):
     """تنظيف، فرز، ورفع history.txt فورياً إلى GitHub مع إرسال إشعار تلغرام"""
+    target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
             # 1. التنظيف والفرز المحلي أولاً
@@ -100,7 +324,7 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
             subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
             subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
 
-            # 3. جلب النسخة البعيدة من GitHub ودمج المحتويين لضمان عدم ضياع أي رابط
+            # 3. جلب النسخة البعيدة من GitHub ودمج المحتويين مع استبعاد أي روابط تم حذفها يدوياً
             subprocess.run(["git", "fetch", "origin", "main"], check=False)
             try:
                 remote_history = subprocess.check_output(
@@ -109,7 +333,7 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
                 )
                 remote_ids = {line.strip() for line in remote_history.splitlines() if line.strip()}
                 local_ids = get_downloaded_links()
-                all_ids = sorted(list(remote_ids.union(local_ids)))
+                all_ids = sorted(list((remote_ids.union(local_ids)) - removed_history_ids))
                 with open('history.txt', 'w', encoding='utf-8') as f:
                     for vid in all_ids:
                         f.write(vid + '\n')
@@ -124,23 +348,26 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
             )
 
             if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
+                removed_history_ids.clear()
                 print("ℹ️ السجل على GitHub محدث ومفرز سلفاً ولا توجد تغييرات جديدة.")
                 if notify_empty:
-                    await send_safe_message(second_account, f"ℹ️ <b>{trigger_label}:</b> لا توجد تغييرات جديدة لرفعها، السجل محدث سلفاً.")
+                    await send_safe_message(target_notify, f"ℹ️ <b>{trigger_label}:</b> لا توجد تغييرات جديدة لرفعها، السجل محدث سلفاً.")
                 return True
 
             # 5. الرفع المباشر إلى GitHub
             push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
             if push_res.returncode == 0:
+                removed_history_ids.clear()
                 print(f"🚀 [{trigger_label}] تم تنظيف السجل، فرزه أبجدياً، ورفعه بنجاح إلى GitHub!")
-                await send_safe_message(second_account, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع سجل <code>history.txt</code> بنجاح إلى GitHub!")
+                await send_safe_message(target_notify, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع سجل <code>history.txt</code> بنجاح إلى GitHub!")
                 return True
             else:
                 # محاولة احتياطية بإجبار الدمج في حال وجود تعارض بسيط
                 subprocess.run(["git", "pull", "origin", "main", "--rebase", "-X", "ours"], check=False)
                 push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
                 if push_retry.returncode == 0:
-                    await send_safe_message(second_account, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع السجل بنجاح إلى GitHub بعد حل التنسيق!")
+                    removed_history_ids.clear()
+                    await send_safe_message(target_notify, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع السجل بنجاح إلى GitHub بعد حل التنسيق!")
                     return True
                 else:
                     raise Exception(push_retry.stderr)
@@ -148,7 +375,77 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
         except Exception as e:
             err_msg = f"⚠️ <b>[{trigger_label}] تعذر الرفع الفوري لسجل history.txt إلى GitHub:</b>\n<code>{str(e)}</code>"
             print(err_msg)
-            await send_safe_message(second_account, err_msg)
+            await send_safe_message(target_notify, err_msg)
+            return False
+
+async def push_channels_to_github_async(trigger_label="تحديث القنوات", notify_entity=None):
+    """دمج ورفع channels.txt فورياً إلى GitHub بعد إضافة أو حذف قناة"""
+    target_notify = notify_entity if notify_entity is not None else second_account
+    async with git_push_lock:
+        try:
+            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
+            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+
+            subprocess.run(["git", "fetch", "origin", "main"], check=False)
+            try:
+                remote_channels_raw = subprocess.check_output(
+                    ["git", "show", "origin/main:channels.txt"],
+                    stderr=subprocess.DEVNULL, text=True
+                )
+                remote_lines = [line.strip() for line in remote_channels_raw.splitlines() if line.strip()]
+                local_lines = read_channels_file()
+
+                merged_lines = []
+                seen_ids = set()
+
+                for line in remote_lines:
+                    cid = extract_channel_id_from_line(line)
+                    if cid in pending_removed_channel_ids or line in pending_removed_channel_ids:
+                        continue
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        merged_lines.append(line)
+
+                for line in local_lines:
+                    cid = extract_channel_id_from_line(line)
+                    if cid in pending_removed_channel_ids or line in pending_removed_channel_ids:
+                        continue
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        merged_lines.append(line)
+
+                write_channels_file(merged_lines)
+            except Exception:
+                pass
+
+            subprocess.run(["git", "add", "channels.txt"], check=True)
+            commit_res = subprocess.run(
+                ["git", "commit", "-m", "🤖 تحديث قائمة القنوات channels.txt [skip ci]"],
+                capture_output=True, text=True
+            )
+
+            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
+                pending_removed_channel_ids.clear()
+                return True
+
+            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            if push_res.returncode == 0:
+                pending_removed_channel_ids.clear()
+                print(f"🚀 [{trigger_label}] تم رفع تحديث channels.txt بنجاح إلى GitHub!")
+                return True
+            else:
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "-X", "ours"], check=False)
+                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+                if push_retry.returncode == 0:
+                    pending_removed_channel_ids.clear()
+                    return True
+                else:
+                    raise Exception(push_retry.stderr)
+
+        except Exception as e:
+            err_msg = f"⚠️ <b>[{trigger_label}] تعذر رفع تحديث channels.txt إلى GitHub:</b>\n<code>{str(e)}</code>"
+            print(err_msg)
+            await send_safe_message(target_notify, err_msg)
             return False
 
 async def main():
@@ -172,7 +469,7 @@ async def main():
         print("❌ خطأ حرج: ملف channels.txt غير موجود!")
         return
 
-    # حلّ كيانات المحادثات مسبقاً لضمان مطابقة الأحداث بدقة
+    # حلّ كيانات المحادثات مسبقاً لضمان مطابقة الأحداث بدقة (الحساب الأول + الحساب الثاني)
     try:
         target_bot_chat = await client.get_entity(target_bot)
     except Exception:
@@ -183,11 +480,16 @@ async def main():
     except Exception:
         second_account_chat = second_account
 
+    me_chat = await client.get_me()
+
+    command_chats = [second_account_chat]
+    second_id = getattr(second_account_chat, 'id', None)
+    if me_chat and getattr(me_chat, 'id', None) != second_id:
+        command_chats.append(me_chat)
+
     # تنظيف وتنسيق السجل الحالي عند بدء التشغيل
     downloaded = clean_and_sort_history()
-
-    with open('channels.txt', 'r', encoding='utf-8') as f:
-        channels = [line.strip() for line in f if line.strip()]
+    channels = read_channels_file()
 
     new_videos_found = 0
     MAX_VIDEOS_PER_RUN = 1000
@@ -202,50 +504,206 @@ async def main():
     quota_exceeded = False
     quota_stopped_at = ""
 
-    # 🚫 فحص أوامر "تجاهل" المرسلة من الحساب الثاني أثناء توقف السكربت (قبل بدء الفحص)
-    try:
-        startup_ignored_ids = []
-        async for msg in client.iter_messages(second_account_chat, limit=50):
-            if msg.out:
-                continue
-            txt = (msg.raw_text or "").strip()
-            if txt.startswith("تجاهل"):
-                for vid in extract_youtube_ids(txt):
-                    if vid not in downloaded:
-                        save_to_history(vid)
-                        downloaded.add(vid)
-                        startup_ignored_ids.append(vid)
+    # 🎛️ معالج موحّد لتنفيذ الأوامر (من الحساب الأول في الرسائل المحفوظة أو محادثة الحساب الثاني، ومن الحساب الثاني)
+    async def process_command_message(msg_text, msg_id, reply_target, is_startup=False):
+        history_changed = False
+        channels_changed = False
 
-        if startup_ignored_ids:
-            print(f"🚫 [تجاهل يدوي عند البدء] تم استبعاد {len(startup_ignored_ids)} فيديو وإضافتها للسجل كناجحة.")
-            pushed = await push_history_to_github_async(trigger_label="تجاهل يدوي (عند البدء)", notify_empty=False)
-            if pushed:
-                downloaded.update(get_downloaded_links())
-                push_state["videos_since_last_push"] = 0
-            ids_preview = "\n".join(f"• <code>{vid}</code>" for vid in startup_ignored_ids[:20])
-            more_note = f"\n... و <code>{len(startup_ignored_ids) - 20}</code> أخرى." if len(startup_ignored_ids) > 20 else ""
-            await send_safe_message(
-                second_account,
-                f"🚫 <b>تم تنفيذ أوامر التجاهل اليدوي بنجاح:</b>\n"
-                f"تمت إضافة <code>{len(startup_ignored_ids)}</code> فيديو إلى <code>history.txt</code> ولن تُعاد مجدداً:\n{ids_preview}{more_note}"
+        if not is_startup and "عدل التاريخ الان" in msg_text:
+            print("📩 تم استلام أمر 'عدل التاريخ الان'، جاري الرفع...")
+            pushed = await push_history_to_github_async(
+                trigger_label="أمر يدوي",
+                notify_empty=True,
+                notify_entity=reply_target
             )
-    except Exception as ignore_scan_err:
-        print(f"⚠️ تنبيه أثناء فحص أوامر التجاهل عند البدء: {ignore_scan_err}")
-
-    # 🔘 استقبال أوامر الحساب الثاني ("عدل التاريخ الان" و "تجاهل") بشكل فوري
-    async def handle_second_account_command(event):
-        msg_text = (event.raw_text or "").strip()
-        if "عدل التاريخ الان" in msg_text:
-            print("📩 تم استلام أمر 'عدل التاريخ الان' من الحساب الثاني، جاري الرفع...")
-            pushed = await push_history_to_github_async(trigger_label="أمر يدوي من الحساب الثاني", notify_empty=True)
             if pushed:
                 downloaded.update(get_downloaded_links())
+                downloaded.difference_update(removed_history_ids)
                 push_state["videos_since_last_push"] = 0
-        elif msg_text.startswith("تجاهل"):
+            return history_changed, channels_changed
+
+        # ➕ أمر إضافة قناة / قنوات
+        if is_add_channel_command(msg_text):
+            raw_inputs = extract_channel_inputs(msg_text)
+            if not raw_inputs:
+                await send_safe_message(
+                    reply_target,
+                    "⚠️ <b>أمر إضافة قناة:</b> لم يتم العثور على رابط أو يوزر قناة صالح في رسالتك.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed
+
+            current_lines = read_channels_file()
+            existing_ids = {extract_channel_id_from_line(l) for l in current_lines}
+
+            added_items = []
+            already_exists = []
+            unresolved = []
+
+            for raw_item in raw_inputs:
+                cid, title = await resolve_channel_id_async(raw_item, youtube_api_key)
+                if not cid:
+                    unresolved.append(raw_item)
+                    continue
+                if cid in existing_ids:
+                    already_exists.append((cid, title))
+                    continue
+
+                formatted_line = format_new_channel_line(cid, current_lines)
+                current_lines.append(formatted_line)
+                existing_ids.add(cid)
+                pending_removed_channel_ids.discard(cid)
+                session_removed_channel_ids.discard(cid)
+                channels.append(formatted_line)
+                added_items.append((cid, title, formatted_line))
+
+            if added_items:
+                write_channels_file(current_lines)
+                channels_changed = True
+                print(f"➕ [إضافة قناة] تمت إضافة {len(added_items)} قناة جديدة إلى channels.txt.")
+                if not is_startup:
+                    await push_channels_to_github_async(trigger_label="إضافة قناة", notify_entity=reply_target)
+
+            parts = []
+            if added_items:
+                lines_txt = "\n".join(
+                    f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}\n  ↳ الصيغة المحفوظة: <code>{fmt}</code>"
+                    for cid, title, fmt in added_items
+                )
+                parts.append(f"➕ <b>تمت إضافة {len(added_items)} قناة إلى <code>channels.txt</code> بنجاح:</b>\n{lines_txt}")
+            if already_exists:
+                ex_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in already_exists)
+                parts.append(f"ℹ️ <b>قنوات موجودة مسبقاً:</b>\n{ex_txt}")
+            if unresolved:
+                un_txt = "\n".join(f"• <code>{u}</code>" for u in unresolved)
+                parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
+
+            await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
+            return history_changed, channels_changed
+
+        # 🗑️ أمر حذف قناة / قنوات
+        if is_remove_channel_command(msg_text):
+            raw_inputs = extract_channel_inputs(msg_text)
+            if not raw_inputs:
+                await send_safe_message(
+                    reply_target,
+                    "⚠️ <b>أمر حذف قناة:</b> لم يتم العثور على رابط أو يوزر قناة صالح في رسالتك.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed
+
+            current_lines = read_channels_file()
+            removed_items = []
+            not_found = []
+            unresolved = []
+
+            for raw_item in raw_inputs:
+                cid, title = await resolve_channel_id_async(raw_item, youtube_api_key)
+                if not cid:
+                    # محاولة مطابقة نصية مباشرة كخيار أخير
+                    if raw_item in current_lines:
+                        current_lines = [l for l in current_lines if l != raw_item]
+                        pending_removed_channel_ids.add(raw_item)
+                        session_removed_channel_ids.add(raw_item)
+                        removed_items.append((raw_item, ""))
+                    else:
+                        unresolved.append(raw_item)
+                    continue
+
+                matched_lines = [l for l in current_lines if extract_channel_id_from_line(l) == cid]
+                if not matched_lines:
+                    not_found.append((cid, title))
+                    continue
+
+                current_lines = [l for l in current_lines if extract_channel_id_from_line(l) != cid]
+                pending_removed_channel_ids.add(cid)
+                session_removed_channel_ids.add(cid)
+                removed_items.append((cid, title))
+
+            if removed_items:
+                write_channels_file(current_lines)
+                channels_changed = True
+                print(f"🗑️ [حذف قناة] تم حذف {len(removed_items)} قناة من channels.txt.")
+                if not is_startup:
+                    await push_channels_to_github_async(trigger_label="حذف قناة", notify_entity=reply_target)
+
+            parts = []
+            if removed_items:
+                rm_txt = "\n".join(
+                    f"• {title + ' — ' if title else ''}{('https://www.youtube.com/channel/' + cid) if cid.startswith('UC') else f'<code>{cid}</code>'}"
+                    for cid, title in removed_items
+                )
+                parts.append(f"🗑️ <b>تم حذف {len(removed_items)} قناة من <code>channels.txt</code> بنجاح:</b>\n{rm_txt}")
+            if not_found:
+                nf_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in not_found)
+                parts.append(f"ℹ️ <b>قنوات غير موجودة أصلاً في <code>channels.txt</code>:</b>\n{nf_txt}")
+            if unresolved:
+                un_txt = "\n".join(f"• <code>{u}</code>" for u in unresolved)
+                parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
+
+            await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
+            return history_changed, channels_changed
+
+        # ♻️ أمر إلغاء تجاهل فيديو / حذف من السجل
+        if is_unignore_command(msg_text):
             extracted = extract_youtube_ids(msg_text)
             if not extracted:
-                await send_safe_message(second_account, "⚠️ <b>أمر تجاهل:</b> لم يتم العثور على روابط يوتيوب صالحة في رسالتك.")
-                return
+                await send_safe_message(
+                    reply_target,
+                    "⚠️ <b>أمر إلغاء تجاهل:</b> لم يتم العثور على روابط يوتيوب صالحة في رسالتك.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed
+
+            newly_removed = []
+            for vid in extracted:
+                if vid in downloaded:
+                    downloaded.discard(vid)
+                    removed_history_ids.add(vid)
+                    newly_removed.append(vid)
+
+            if not newly_removed:
+                await send_safe_message(
+                    reply_target,
+                    "ℹ️ <b>أمر إلغاء تجاهل:</b> الفيديوهات المرسلة غير موجودة أصلاً في السجل.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed
+
+            remove_from_history(newly_removed)
+            history_changed = True
+            print(f"♻️ [إلغاء تجاهل] تم حذف {len(newly_removed)} فيديو من السجل.")
+            if not is_startup:
+                pushed = await push_history_to_github_async(
+                    trigger_label="إلغاء تجاهل فوري",
+                    notify_empty=False,
+                    notify_entity=reply_target
+                )
+                if pushed:
+                    downloaded.update(get_downloaded_links())
+                    downloaded.difference_update(removed_history_ids)
+                    push_state["videos_since_last_push"] = 0
+
+            ids_preview = "\n".join(f"• <code>{vid}</code>" for vid in newly_removed[:20])
+            more_note = f"\n... و <code>{len(newly_removed) - 20}</code> أخرى." if len(newly_removed) > 20 else ""
+            await send_safe_message(
+                reply_target,
+                f"♻️ <b>تم إلغاء التجاهل بنجاح:</b>\n"
+                f"تم حذف <code>{len(newly_removed)}</code> فيديو من <code>history.txt</code> وستُحمّل مجدداً:\n{ids_preview}{more_note}",
+                reply_to=msg_id
+            )
+            return history_changed, channels_changed
+
+        # 🚫 أمر تجاهل فيديو / اعتباره ناجحاً
+        if msg_text.startswith("تجاهل"):
+            extracted = extract_youtube_ids(msg_text)
+            if not extracted:
+                await send_safe_message(
+                    reply_target,
+                    "⚠️ <b>أمر تجاهل:</b> لم يتم العثور على روابط يوتيوب صالحة في رسالتك.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed
 
             newly_ignored = []
             for vid in extracted:
@@ -255,25 +713,92 @@ async def main():
                     newly_ignored.append(vid)
 
             if not newly_ignored:
-                await send_safe_message(second_account, "ℹ️ <b>أمر تجاهل:</b> جميع الفيديوهات المرسلة موجودة مسبقاً في السجل.")
-                return
+                await send_safe_message(
+                    reply_target,
+                    "ℹ️ <b>أمر تجاهل:</b> جميع الفيديوهات المرسلة موجودة مسبقاً في السجل.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed
 
-            print(f"🚫 [تجاهل يدوي فوري] تم استبعاد {len(newly_ignored)} فيديو وإضافتها للسجل.")
-            pushed = await push_history_to_github_async(trigger_label="تجاهل يدوي فوري", notify_empty=False)
-            if pushed:
-                downloaded.update(get_downloaded_links())
-                push_state["videos_since_last_push"] = 0
+            history_changed = True
+            print(f"🚫 [تجاهل يدوي] تم استبعاد {len(newly_ignored)} فيديو وإضافتها للسجل.")
+            if not is_startup:
+                pushed = await push_history_to_github_async(
+                    trigger_label="تجاهل يدوي فوري",
+                    notify_empty=False,
+                    notify_entity=reply_target
+                )
+                if pushed:
+                    downloaded.update(get_downloaded_links())
+                    downloaded.difference_update(removed_history_ids)
+                    push_state["videos_since_last_push"] = 0
+
             ids_preview = "\n".join(f"• <code>{vid}</code>" for vid in newly_ignored[:20])
             more_note = f"\n... و <code>{len(newly_ignored) - 20}</code> أخرى." if len(newly_ignored) > 20 else ""
             await send_safe_message(
-                second_account,
-                f"🚫 <b>تم التجاهل الفوري بنجاح:</b>\n"
-                f"تمت إضافة <code>{len(newly_ignored)}</code> فيديو إلى <code>history.txt</code> ولن تُعاد مجدداً:\n{ids_preview}{more_note}"
+                reply_target,
+                f"🚫 <b>تم التجاهل بنجاح:</b>\n"
+                f"تمت إضافة <code>{len(newly_ignored)}</code> فيديو إلى <code>history.txt</code> ولن تُعاد مجدداً:\n{ids_preview}{more_note}",
+                reply_to=msg_id
             )
+            return history_changed, channels_changed
+
+        return history_changed, channels_changed
+
+    # 🔍 فحص الأوامر المرسلة أثناء توقف السكربت (من الحساب الأول في الرسائل المحفوظة أو محادثة الحساب الثاني، ومن الحساب الثاني)
+    try:
+        startup_history_dirty = False
+        startup_channels_dirty = False
+
+        for chat_target in command_chats:
+            recent_msgs = []
+            async for msg in client.iter_messages(chat_target, limit=50):
+                recent_msgs.append(msg)
+
+            handled_ids = {
+                m.reply_to_msg_id
+                for m in recent_msgs
+                if m.out and getattr(m, 'reply_to_msg_id', None) and is_script_reply((m.raw_text or "").strip())
+            }
+            max_handled_id = max(handled_ids) if handled_ids else 0
+
+            for msg in reversed(recent_msgs):
+                if msg.id in handled_ids or msg.id <= max_handled_id:
+                    continue
+                txt = (msg.raw_text or "").strip()
+                if not txt or is_script_reply(txt):
+                    continue
+                if is_add_channel_command(txt) or is_remove_channel_command(txt) or is_unignore_command(txt) or txt.startswith("تجاهل"):
+                    h_changed, c_changed = await process_command_message(txt, msg.id, chat_target, is_startup=True)
+                    startup_history_dirty = startup_history_dirty or h_changed
+                    startup_channels_dirty = startup_channels_dirty or c_changed
+
+        if startup_history_dirty:
+            pushed = await push_history_to_github_async(trigger_label="تحديث يدوي للسجل (عند البدء)", notify_empty=False)
+            if pushed:
+                downloaded.update(get_downloaded_links())
+                downloaded.difference_update(removed_history_ids)
+                push_state["videos_since_last_push"] = 0
+
+        if startup_channels_dirty:
+            await push_channels_to_github_async(trigger_label="تحديث القنوات (عند البدء)")
+            channels = read_channels_file()
+    except Exception as startup_cmd_err:
+        print(f"⚠️ تنبيه أثناء فحص الأوامر عند البدء: {startup_cmd_err}")
+
+    # 🔘 استقبال الأوامر الفورية من الحساب الأول والثاني معاً
+    async def handle_control_command(event):
+        if event.message.id in script_sent_msg_ids:
+            return
+        msg_text = (event.raw_text or "").strip()
+        if not msg_text or is_script_reply(msg_text):
+            return
+        reply_target = await event.get_chat()
+        await process_command_message(msg_text, event.message.id, reply_target, is_startup=False)
 
     client.add_event_handler(
-        handle_second_account_command,
-        events.NewMessage(chats=second_account_chat, incoming=True)
+        handle_control_command,
+        events.NewMessage(chats=command_chats)
     )
 
     # 🔔 استقبال ردود البوت الفورية (الرسائل الجديدة + الرسائل المعدّلة) عبر الأحداث
@@ -298,15 +823,11 @@ async def main():
             if new_videos_found >= MAX_VIDEOS_PER_RUN or time_limit_reached or quota_exceeded:
                 break
 
-            channel_id_match = re.search(r'channel_id=([A-Za-z0-9_-]+)', channel_line)
-            if channel_id_match:
-                channel_id = channel_id_match.group(1)
-            else:
-                channel_id_direct = re.search(r'channel/(UC[A-Za-z0-9_-]+)', channel_line)
-                if channel_id_direct:
-                    channel_id = channel_id_direct.group(1)
-                else:
-                    channel_id = channel_line.strip()
+            channel_id = extract_channel_id_from_line(channel_line)
+
+            if channel_id in session_removed_channel_ids or channel_line in session_removed_channel_ids:
+                print(f"🗑️ تم تخطي القناة المحذوفة أثناء التشغيل: {channel_id}")
+                continue
 
             print(f"\n📡 [{idx}/{len(channels)}] جاري جلب أحدث 50 فيديو للقناة: {channel_id}")
 
@@ -347,12 +868,14 @@ async def main():
 
                 print(f"❌ خطأ HTTP في القناة ({channel_id}): {http_err}")
                 failed_channels += 1
-                failed_channels_list.append(f"• <b>[{idx}]</b> <code>{channel_line}</code>\n  ↳ السبب: <code>{http_err}</code>")
+                channel_display = format_channel_link(channel_line, channel_id)
+                failed_channels_list.append(f"• <b>[{idx}]</b> {channel_display}\n  ↳ السبب: <code>{http_err}</code>")
                 continue
             except Exception as api_error:
                 print(f"❌ خطأ في القناة أو صيغة الرابط خاطئة: {api_error}")
                 failed_channels += 1
-                failed_channels_list.append(f"• <b>[{idx}]</b> <code>{channel_line}</code>\n  ↳ السبب: <code>{api_error}</code>")
+                channel_display = format_channel_link(channel_line, channel_id)
+                failed_channels_list.append(f"• <b>[{idx}]</b> {channel_display}\n  ↳ السبب: <code>{api_error}</code>")
                 continue
 
             if not entries: continue
@@ -682,6 +1205,7 @@ async def main():
                     pushed = await push_history_to_github_async(trigger_label="رفع تلقائي دوري", notify_empty=False)
                     if pushed:
                         downloaded.update(get_downloaded_links())
+                        downloaded.difference_update(removed_history_ids)
                         push_state["videos_since_last_push"] = 0
 
                 await asyncio.sleep(2)
