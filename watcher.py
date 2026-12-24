@@ -11,6 +11,9 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import RPCError
 
+# توقيع خاص لتمييز الرسائل المرسلة من السكربت وتجاهل أي أوامر بداخلها
+SCRIPT_SIGNATURE = "🤖 [YT-SCRIPT]"
+
 # --- دالة مساعدة لتحويل المعرفات ---
 def parse_entity(val):
     if not val:
@@ -21,7 +24,7 @@ def parse_entity(val):
     return val_str
 
 def extract_channel_id_from_line(channel_line):
-    """استخراج معرّف القناة من سطر في channels.txt بنفس المنطق الأصلي"""
+    """استخراج معرّف القناة من سطر في channels.txt أو archive_queue.txt بنفس المنطق الأصلي"""
     channel_id_match = re.search(r'channel_id=([A-Za-z0-9_-]+)', channel_line)
     if channel_id_match:
         return channel_id_match.group(1)
@@ -31,7 +34,7 @@ def extract_channel_id_from_line(channel_line):
     return channel_line.strip()
 
 def format_channel_link(channel_line, channel_id):
-    """تنسيق القناة الفاشلة كرابط يوتيوب قابل للفتح مباشرة"""
+    """تنسيق القناة كرابط يوتيوب قابل للفتح مباشرة"""
     if channel_id and channel_id.startswith('UC'):
         return f"https://www.youtube.com/channel/{channel_id}"
     if channel_line.startswith(('http://', 'https://')):
@@ -54,11 +57,26 @@ def format_new_channel_line(channel_id, existing_lines):
             return channel_id
     return f"https://www.youtube.com/channel/{channel_id}"
 
-def is_script_reply(text):
-    """تمييز رسائل وتقارير السكربت التلقائية حتى لا يعيد تنفيذها كأوامر من الحساب الأول"""
-    if not text:
+def is_report_message(msg):
+    """التحقق مما إذا كانت الرسالة أحد تقارير نهاية الدورة المرسلة من السكربت"""
+    if not msg or not getattr(msg, 'out', False):
         return False
-    return text.startswith(("🚫", "♻️", "ℹ️", "⚠️", "✅", "🗑️", "➕", "📊", "❌"))
+    text = (getattr(msg, 'raw_text', None) or getattr(msg, 'text', None) or "").strip()
+    report_prefixes = (
+        "📊 تقرير تفصيلي لإنهاء الدورة",
+        "❌ قائمة القنوات التي فشلت",
+        "📊 تقرير الحالات الخاصة والروابط الفاشلة",
+    )
+    return text.startswith(report_prefixes)
+
+def is_script_message(msg):
+    """تمييز الرسائل المرسلة من السكربت عبر التوقيع الخاص به لتجاهل أي أوامر بداخلها"""
+    if not msg or not getattr(msg, 'out', False):
+        return False
+    text = (getattr(msg, 'raw_text', None) or getattr(msg, 'text', None) or "").strip()
+    if SCRIPT_SIGNATURE in text or is_report_message(msg):
+        return True
+    return False
 
 def is_unignore_command(text):
     """التحقق مما إذا كانت الرسالة أمر إلغاء تجاهل / حذف من السجل"""
@@ -71,6 +89,24 @@ def is_add_channel_command(text):
 def is_remove_channel_command(text):
     """التحقق مما إذا كانت الرسالة أمر حذف قناة"""
     return text.startswith(("حذف قنوات", "حذف قناة", "إزالة قنوات", "ازالة قنوات", "إزالة قناة", "ازالة قناة", "مسح قنوات", "مسح قناة"))
+
+def is_archive_channel_command(text):
+    """التحقق مما إذا كانت الرسالة أمر أرشفة قناة بالكامل بالتقسيط"""
+    return text.startswith((
+        "أرشفة قنوات", "ارشفة قنوات", "أرشفة قناة", "ارشفة قناة",
+        "أرشف قنوات", "ارشف قنوات", "أرشف قناة", "ارشف قناة",
+        "أرشفة", "ارشفة"
+    ))
+
+def is_cancel_archive_command(text):
+    """التحقق مما إذا كانت الرسالة أمر إلغاء/إيقاف أرشفة قناة"""
+    return text.startswith((
+        "إلغاء أرشفة قنوات", "الغاء ارشفة قنوات", "إلغاء ارشفة قنوات", "الغاء أرشفة قنوات",
+        "إلغاء أرشفة قناة", "الغاء ارشفة قناة", "إلغاء ارشفة قناة", "الغاء أرشفة قناة",
+        "إلغاء الأرشفة", "الغاء الارشفة", "إلغاء أرشفة", "الغاء ارشفة", "إلغاء ارشفة", "الغاء أرشفة",
+        "إيقاف أرشفة", "ايقاف ارشفة", "إيقاف ارشفة", "ايقاف أرشفة",
+        "حذف من الأرشفة", "حذف من الارشفة"
+    ))
 
 def extract_youtube_ids(text):
     """استخراج معرّفات فيديوهات يوتيوب من الروابط المختلفة أو المعرّفات المباشرة"""
@@ -101,6 +137,14 @@ def extract_youtube_ids(text):
 def extract_channel_inputs(text):
     """استخراج روابط القنوات أو اليوزرات (@handle) أو معرّفات UC من رسالة الأمر"""
     cmd_prefixes = (
+        "إلغاء أرشفة قنوات", "الغاء ارشفة قنوات", "إلغاء ارشفة قنوات", "الغاء أرشفة قنوات",
+        "إلغاء أرشفة قناة", "الغاء ارشفة قناة", "إلغاء ارشفة قناة", "الغاء أرشفة قناة",
+        "إلغاء الأرشفة", "الغاء الارشفة", "إلغاء أرشفة", "الغاء ارشفة", "إلغاء ارشفة", "الغاء أرشفة",
+        "إيقاف أرشفة", "ايقاف ارشفة", "إيقاف ارشفة", "ايقاف أرشفة",
+        "حذف من الأرشفة", "حذف من الارشفة",
+        "أرشفة قنوات", "ارشفة قنوات", "أرشفة قناة", "ارشفة قناة",
+        "أرشف قنوات", "ارشف قنوات", "أرشف قناة", "ارشف قناة",
+        "أرشفة", "ارشفة",
         "إضافة قنوات", "اضافة قنوات", "إضافة قناة", "اضافة قناة",
         "أضف قنوات", "اضف قنوات", "أضف قناة", "اضف قناة",
         "حذف قنوات", "حذف قناة", "إزالة قنوات", "ازالة قنوات",
@@ -244,12 +288,16 @@ youtube_api_key = os.environ.get('YOUTUBE_API_KEY', '')
 target_bot = parse_entity(os.environ.get('TARGET_BOT', ''))
 second_account = parse_entity(os.environ.get('SECOND_ACCOUNT', ''))
 
+ARCHIVE_QUEUE_FILE = 'archive_queue.txt'
+
 # ----------------------------------------------------------------------
 client = TelegramClient(StringSession(session_string), api_id, api_hash)
 git_push_lock = asyncio.Lock()
 removed_history_ids = set()  # معرّفات فيديوهات محذوفة يدوياً لضمان عدم عودتها أثناء الدمج مع GitHub
 pending_removed_channel_ids = set()  # معرّفات قنوات محذوفة يدوياً بانتظار المزامنة مع GitHub
 session_removed_channel_ids = set()  # معرّفات قنوات محذوفة خلال الدورة الحالية لتخطيها فوراً
+pending_removed_archive_ids = set()  # معرّفات قنوات أرشفة محذوفة/مكتملة بانتظار المزامنة مع GitHub
+session_removed_archive_ids = set()  # معرّفات قنوات أرشفة تم إلغاؤها خلال الدورة الحالية لتخطيها فوراً
 script_sent_msg_ids = set()  # معرّفات الرسائل التي أرسلها السكربت نفسه لتفادي التقاطها كأوامر
 
 def get_downloaded_links():
@@ -296,13 +344,29 @@ def write_channels_file(lines):
             if line.strip():
                 f.write(line.strip() + '\n')
 
-async def send_safe_message(entity, text, parse_mode='html', reply_to=None):
-    """دالة مساعدة لإرسال الرسائل وتفادي انهيار السكربت عند خطأ الصلاحيات"""
+def read_archive_queue_file():
+    """قراءة سطور طابور الأرشفة archive_queue.txt"""
+    if not os.path.exists(ARCHIVE_QUEUE_FILE): return []
+    with open(ARCHIVE_QUEUE_FILE, 'r', encoding='utf-8') as f:
+        return [line.strip() for line in f if line.strip()]
+
+def write_archive_queue_file(lines):
+    """كتابة سطور طابور الأرشفة archive_queue.txt"""
+    with open(ARCHIVE_QUEUE_FILE, 'w', encoding='utf-8') as f:
+        for line in lines:
+            if line.strip():
+                f.write(line.strip() + '\n')
+
+async def send_safe_message(entity, text, parse_mode='html', reply_to=None, add_signature=True):
+    """دالة مساعدة لإرسال الرسائل مع إضافة توقيع السكربت تلقائياً لرسائل الإشعارات والتقارير"""
     if not entity:
         print("⚠️ لم يتم تحديد المستلم للإرسال.")
         return False
+    final_text = text
+    if add_signature and entity != target_bot and SCRIPT_SIGNATURE not in final_text:
+        final_text = f"{final_text}\n\n{SCRIPT_SIGNATURE}"
     try:
-        sent = await client.send_message(entity, text, parse_mode=parse_mode, reply_to=reply_to)
+        sent = await client.send_message(entity, final_text, parse_mode=parse_mode, reply_to=reply_to)
         if sent and getattr(sent, 'id', None):
             script_sent_msg_ids.add(sent.id)
         return True
@@ -448,6 +512,76 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
             await send_safe_message(target_notify, err_msg)
             return False
 
+async def push_archive_queue_to_github_async(trigger_label="تحديث طابور الأرشفة", notify_entity=None):
+    """دمج ورفع archive_queue.txt فورياً إلى GitHub بعد إضافة/إلغاء/اكتمال أرشفة قناة"""
+    target_notify = notify_entity if notify_entity is not None else second_account
+    async with git_push_lock:
+        try:
+            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
+            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+
+            subprocess.run(["git", "fetch", "origin", "main"], check=False)
+            local_lines = read_archive_queue_file()
+            try:
+                remote_raw = subprocess.check_output(
+                    ["git", "show", f"origin/main:{ARCHIVE_QUEUE_FILE}"],
+                    stderr=subprocess.DEVNULL, text=True
+                )
+                remote_lines = [line.strip() for line in remote_raw.splitlines() if line.strip()]
+            except Exception:
+                remote_lines = []
+
+            merged_lines = []
+            seen_ids = set()
+
+            for line in remote_lines:
+                cid = extract_channel_id_from_line(line)
+                if cid in pending_removed_archive_ids or line in pending_removed_archive_ids:
+                    continue
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    merged_lines.append(line)
+
+            for line in local_lines:
+                cid = extract_channel_id_from_line(line)
+                if cid in pending_removed_archive_ids or line in pending_removed_archive_ids:
+                    continue
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    merged_lines.append(line)
+
+            write_archive_queue_file(merged_lines)
+
+            subprocess.run(["git", "add", ARCHIVE_QUEUE_FILE], check=True)
+            commit_res = subprocess.run(
+                ["git", "commit", "-m", f"🤖 تحديث طابور الأرشفة {ARCHIVE_QUEUE_FILE} [skip ci]"],
+                capture_output=True, text=True
+            )
+
+            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
+                pending_removed_archive_ids.clear()
+                return True
+
+            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            if push_res.returncode == 0:
+                pending_removed_archive_ids.clear()
+                print(f"🚀 [{trigger_label}] تم رفع تحديث {ARCHIVE_QUEUE_FILE} بنجاح إلى GitHub!")
+                return True
+            else:
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "-X", "ours"], check=False)
+                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+                if push_retry.returncode == 0:
+                    pending_removed_archive_ids.clear()
+                    return True
+                else:
+                    raise Exception(push_retry.stderr)
+
+        except Exception as e:
+            err_msg = f"⚠️ <b>[{trigger_label}] تعذر رفع تحديث {ARCHIVE_QUEUE_FILE} إلى GitHub:</b>\n<code>{str(e)}</code>"
+            print(err_msg)
+            await send_safe_message(target_notify, err_msg)
+            return False
+
 async def main():
     await client.start()
 
@@ -459,7 +593,12 @@ async def main():
     PROBE_RESPONSE_TIMEOUT = 120  # مهلة انتظار رد البوت على رسالة التحقق (بالثواني)
     MAX_PROBE_RESTARTS = 3  # أقصى عدد مرات لإعادة البدء إذا نسي البوت التحميل
 
-    print("🚀 بدء التشغيل بدعم الأحداث الفورية (Events) والرفع والدمج المباشر لـ history.txt...")
+    # إعدادات الأرشفة بالتقسيط (تعمل بعد الانتهاء من كل الفيديوهات الجديدة في channels.txt)
+    ARCHIVE_BATCH_PER_CHANNEL = 10  # عدد الفيديوهات القديمة التي تُؤرشف من كل قناة في الدورة الواحدة
+    ARCHIVE_MAX_TOTAL_PER_RUN = 50  # السقف الإجمالي لفيديوهات الأرشفة القديمة في الدورة الواحدة
+    MAX_ARCHIVE_PAGES_PER_CHANNEL = 200  # سقف أمان لعدد الصفحات (حتى 10,000 فيديو للقناة)
+
+    print("🚀 بدء التشغيل بدعم الأحداث الفورية (Events) والأرشفة بالتقسيط والرفع المباشر لـ GitHub...")
 
     if not youtube_api_key or not target_bot or not second_account:
         print("❌ خطأ حرج: لم يتم العثور على بعض المتغيرات السرية في البيئة!")
@@ -492,12 +631,15 @@ async def main():
     channels = read_channels_file()
 
     new_videos_found = 0
+    archived_videos_found = 0
     MAX_VIDEOS_PER_RUN = 1000
     push_state = {"videos_since_last_push": 0}
 
     successful_channels = 0
     failed_channels = 0
     failed_channels_list = []
+    completed_archive_channels = []
+    archive_queue_dirty = False
 
     report_items = []
     time_limit_reached = False
@@ -508,6 +650,7 @@ async def main():
     async def process_command_message(msg_text, msg_id, reply_target, is_startup=False):
         history_changed = False
         channels_changed = False
+        archive_changed = False
 
         if not is_startup and "عدل التاريخ الان" in msg_text:
             print("📩 تم استلام أمر 'عدل التاريخ الان'، جاري الرفع...")
@@ -520,7 +663,130 @@ async def main():
                 downloaded.update(get_downloaded_links())
                 downloaded.difference_update(removed_history_ids)
                 push_state["videos_since_last_push"] = 0
-            return history_changed, channels_changed
+            return history_changed, channels_changed, archive_changed
+
+        # 🛑 أمر إلغاء / إيقاف أرشفة قناة
+        if is_cancel_archive_command(msg_text):
+            raw_inputs = extract_channel_inputs(msg_text)
+            if not raw_inputs:
+                await send_safe_message(
+                    reply_target,
+                    "⚠️ <b>أمر إلغاء أرشفة:</b> لم يتم العثور على رابط أو يوزر قناة صالح في رسالتك.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed, archive_changed
+
+            current_archive = read_archive_queue_file()
+            removed_items = []
+            not_found = []
+            unresolved = []
+
+            for raw_item in raw_inputs:
+                cid, title = await resolve_channel_id_async(raw_item, youtube_api_key)
+                if not cid:
+                    if raw_item in current_archive:
+                        current_archive = [l for l in current_archive if l != raw_item]
+                        pending_removed_archive_ids.add(raw_item)
+                        session_removed_archive_ids.add(raw_item)
+                        removed_items.append((raw_item, ""))
+                    else:
+                        unresolved.append(raw_item)
+                    continue
+
+                matched_lines = [l for l in current_archive if extract_channel_id_from_line(l) == cid]
+                if not matched_lines:
+                    not_found.append((cid, title))
+                    continue
+
+                current_archive = [l for l in current_archive if extract_channel_id_from_line(l) != cid]
+                pending_removed_archive_ids.add(cid)
+                session_removed_archive_ids.add(cid)
+                removed_items.append((cid, title))
+
+            if removed_items:
+                write_archive_queue_file(current_archive)
+                archive_changed = True
+                print(f"🛑 [إلغاء أرشفة] تمت إزالة {len(removed_items)} قناة من {ARCHIVE_QUEUE_FILE}.")
+                if not is_startup:
+                    await push_archive_queue_to_github_async(trigger_label="إلغاء أرشفة قناة", notify_entity=reply_target)
+
+            parts = []
+            if removed_items:
+                rm_txt = "\n".join(
+                    f"• {title + ' — ' if title else ''}{('https://www.youtube.com/channel/' + cid) if cid.startswith('UC') else f'<code>{cid}</code>'}"
+                    for cid, title in removed_items
+                )
+                parts.append(f"🛑 <b>تمت إزالة {len(removed_items)} قناة من طابور الأرشفة بنجاح:</b>\n{rm_txt}")
+            if not_found:
+                nf_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in not_found)
+                parts.append(f"ℹ️ <b>قنوات غير موجودة أصلاً في طابور الأرشفة:</b>\n{nf_txt}")
+            if unresolved:
+                un_txt = "\n".join(f"• <code>{u}</code>" for u in unresolved)
+                parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
+
+            await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
+            return history_changed, channels_changed, archive_changed
+
+        # 📦 أمر أرشفة قناة بالكامل بالتقسيط
+        if is_archive_channel_command(msg_text):
+            raw_inputs = extract_channel_inputs(msg_text)
+            if not raw_inputs:
+                await send_safe_message(
+                    reply_target,
+                    "⚠️ <b>أمر أرشفة قناة:</b> لم يتم العثور على رابط أو يوزر قناة صالح في رسالتك.",
+                    reply_to=msg_id
+                )
+                return history_changed, channels_changed, archive_changed
+
+            current_archive = read_archive_queue_file()
+            existing_archive_ids = {extract_channel_id_from_line(l) for l in current_archive}
+
+            added_items = []
+            already_queued = []
+            unresolved = []
+
+            for raw_item in raw_inputs:
+                cid, title = await resolve_channel_id_async(raw_item, youtube_api_key)
+                if not cid:
+                    unresolved.append(raw_item)
+                    continue
+                if cid in existing_archive_ids:
+                    already_queued.append((cid, title))
+                    continue
+
+                entry_line = f"https://www.youtube.com/channel/{cid}"
+                current_archive.append(entry_line)
+                existing_archive_ids.add(cid)
+                pending_removed_archive_ids.discard(cid)
+                session_removed_archive_ids.discard(cid)
+                added_items.append((cid, title))
+
+            if added_items:
+                write_archive_queue_file(current_archive)
+                archive_changed = True
+                print(f"📦 [أرشفة قناة] تمت إضافة {len(added_items)} قناة إلى {ARCHIVE_QUEUE_FILE}.")
+                if not is_startup:
+                    await push_archive_queue_to_github_async(trigger_label="إضافة لقائمة الأرشفة", notify_entity=reply_target)
+
+            parts = []
+            if added_items:
+                lines_txt = "\n".join(
+                    f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}"
+                    for cid, title in added_items
+                )
+                parts.append(
+                    f"📦 <b>تمت إضافة {len(added_items)} قناة إلى طابور الأرشفة بالتقسيط:</b>\n{lines_txt}\n\n"
+                    f"⏳ سيتم أرشفة <code>{ARCHIVE_BATCH_PER_CHANNEL}</code> فيديوهات قديمة منها في كل دورة بعد الانتهاء من كل الفيديوهات الجديدة، وتُزال تلقائياً فور اكتمالها."
+                )
+            if already_queued:
+                ex_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in already_queued)
+                parts.append(f"ℹ️ <b>قنوات موجودة مسبقاً في طابور الأرشفة:</b>\n{ex_txt}")
+            if unresolved:
+                un_txt = "\n".join(f"• <code>{u}</code>" for u in unresolved)
+                parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
+
+            await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
+            return history_changed, channels_changed, archive_changed
 
         # ➕ أمر إضافة قناة / قنوات
         if is_add_channel_command(msg_text):
@@ -531,7 +797,7 @@ async def main():
                     "⚠️ <b>أمر إضافة قناة:</b> لم يتم العثور على رابط أو يوزر قناة صالح في رسالتك.",
                     reply_to=msg_id
                 )
-                return history_changed, channels_changed
+                return history_changed, channels_changed, archive_changed
 
             current_lines = read_channels_file()
             existing_ids = {extract_channel_id_from_line(l) for l in current_lines}
@@ -579,7 +845,7 @@ async def main():
                 parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
 
             await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
-            return history_changed, channels_changed
+            return history_changed, channels_changed, archive_changed
 
         # 🗑️ أمر حذف قناة / قنوات
         if is_remove_channel_command(msg_text):
@@ -590,7 +856,7 @@ async def main():
                     "⚠️ <b>أمر حذف قناة:</b> لم يتم العثور على رابط أو يوزر قناة صالح في رسالتك.",
                     reply_to=msg_id
                 )
-                return history_changed, channels_changed
+                return history_changed, channels_changed, archive_changed
 
             current_lines = read_channels_file()
             removed_items = []
@@ -642,7 +908,7 @@ async def main():
                 parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
 
             await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
-            return history_changed, channels_changed
+            return history_changed, channels_changed, archive_changed
 
         # ♻️ أمر إلغاء تجاهل فيديو / حذف من السجل
         if is_unignore_command(msg_text):
@@ -653,7 +919,7 @@ async def main():
                     "⚠️ <b>أمر إلغاء تجاهل:</b> لم يتم العثور على روابط يوتيوب صالحة في رسالتك.",
                     reply_to=msg_id
                 )
-                return history_changed, channels_changed
+                return history_changed, channels_changed, archive_changed
 
             newly_removed = []
             for vid in extracted:
@@ -668,7 +934,7 @@ async def main():
                     "ℹ️ <b>أمر إلغاء تجاهل:</b> الفيديوهات المرسلة غير موجودة أصلاً في السجل.",
                     reply_to=msg_id
                 )
-                return history_changed, channels_changed
+                return history_changed, channels_changed, archive_changed
 
             remove_from_history(newly_removed)
             history_changed = True
@@ -692,7 +958,7 @@ async def main():
                 f"تم حذف <code>{len(newly_removed)}</code> فيديو من <code>history.txt</code> وستُحمّل مجدداً:\n{ids_preview}{more_note}",
                 reply_to=msg_id
             )
-            return history_changed, channels_changed
+            return history_changed, channels_changed, archive_changed
 
         # 🚫 أمر تجاهل فيديو / اعتباره ناجحاً
         if msg_text.startswith("تجاهل"):
@@ -703,7 +969,7 @@ async def main():
                     "⚠️ <b>أمر تجاهل:</b> لم يتم العثور على روابط يوتيوب صالحة في رسالتك.",
                     reply_to=msg_id
                 )
-                return history_changed, channels_changed
+                return history_changed, channels_changed, archive_changed
 
             newly_ignored = []
             for vid in extracted:
@@ -718,7 +984,7 @@ async def main():
                     "ℹ️ <b>أمر تجاهل:</b> جميع الفيديوهات المرسلة موجودة مسبقاً في السجل.",
                     reply_to=msg_id
                 )
-                return history_changed, channels_changed
+                return history_changed, channels_changed, archive_changed
 
             history_changed = True
             print(f"🚫 [تجاهل يدوي] تم استبعاد {len(newly_ignored)} فيديو وإضافتها للسجل.")
@@ -741,37 +1007,55 @@ async def main():
                 f"تمت إضافة <code>{len(newly_ignored)}</code> فيديو إلى <code>history.txt</code> ولن تُعاد مجدداً:\n{ids_preview}{more_note}",
                 reply_to=msg_id
             )
-            return history_changed, channels_changed
+            return history_changed, channels_changed, archive_changed
 
-        return history_changed, channels_changed
+        return history_changed, channels_changed, archive_changed
 
-    # 🔍 فحص الأوامر المرسلة أثناء توقف السكربت (من الحساب الأول في الرسائل المحفوظة أو محادثة الحساب الثاني، ومن الحساب الثاني)
+    # 🔍 فحص الأوامر المرسلة بعد آخر تقرير فقط (في محادثة الحساب الثاني والرسائل المحفوظة للحساب الأول)
     try:
         startup_history_dirty = False
         startup_channels_dirty = False
+        startup_archive_dirty = False
+        last_report_date = None
 
         for chat_target in command_chats:
+            is_reports_chat = (chat_target is second_account_chat)
             recent_msgs = []
-            async for msg in client.iter_messages(chat_target, limit=50):
+            async for msg in client.iter_messages(chat_target, limit=100):
+                if is_reports_chat and is_report_message(msg):
+                    last_report_date = msg.date
+                    break
+                if not is_reports_chat and last_report_date and msg.date and msg.date <= last_report_date:
+                    break
                 recent_msgs.append(msg)
 
             handled_ids = {
                 m.reply_to_msg_id
                 for m in recent_msgs
-                if m.out and getattr(m, 'reply_to_msg_id', None) and is_script_reply((m.raw_text or "").strip())
+                if is_script_message(m) and getattr(m, 'reply_to_msg_id', None)
             }
             max_handled_id = max(handled_ids) if handled_ids else 0
 
             for msg in reversed(recent_msgs):
+                if is_script_message(msg):
+                    continue
                 if msg.id in handled_ids or msg.id <= max_handled_id:
                     continue
                 txt = (msg.raw_text or "").strip()
-                if not txt or is_script_reply(txt):
+                if not txt:
                     continue
-                if is_add_channel_command(txt) or is_remove_channel_command(txt) or is_unignore_command(txt) or txt.startswith("تجاهل"):
-                    h_changed, c_changed = await process_command_message(txt, msg.id, chat_target, is_startup=True)
+                if (
+                    is_cancel_archive_command(txt)
+                    or is_archive_channel_command(txt)
+                    or is_add_channel_command(txt)
+                    or is_remove_channel_command(txt)
+                    or is_unignore_command(txt)
+                    or txt.startswith("تجاهل")
+                ):
+                    h_changed, c_changed, a_changed = await process_command_message(txt, msg.id, chat_target, is_startup=True)
                     startup_history_dirty = startup_history_dirty or h_changed
                     startup_channels_dirty = startup_channels_dirty or c_changed
+                    startup_archive_dirty = startup_archive_dirty or a_changed
 
         if startup_history_dirty:
             pushed = await push_history_to_github_async(trigger_label="تحديث يدوي للسجل (عند البدء)", notify_empty=False)
@@ -783,15 +1067,18 @@ async def main():
         if startup_channels_dirty:
             await push_channels_to_github_async(trigger_label="تحديث القنوات (عند البدء)")
             channels = read_channels_file()
+
+        if startup_archive_dirty:
+            await push_archive_queue_to_github_async(trigger_label="تحديث طابور الأرشفة (عند البدء)")
     except Exception as startup_cmd_err:
         print(f"⚠️ تنبيه أثناء فحص الأوامر عند البدء: {startup_cmd_err}")
 
-    # 🔘 استقبال الأوامر الفورية من الحساب الأول والثاني معاً
+    # 🔘 استقبال الأوامر الفورية من الحساب الأول والثاني معاً (مع تجاهل أي رسالة تحمل توقيع السكربت)
     async def handle_control_command(event):
-        if event.message.id in script_sent_msg_ids:
+        if event.message.id in script_sent_msg_ids or is_script_message(event.message):
             return
         msg_text = (event.raw_text or "").strip()
-        if not msg_text or is_script_reply(msg_text):
+        if not msg_text:
             return
         reply_target = await event.get_chat()
         await process_command_message(msg_text, event.message.id, reply_target, is_startup=False)
@@ -818,9 +1105,349 @@ async def main():
         events.MessageEdited(chats=target_bot_chat, incoming=True)
     )
 
+    # 🎬 دالة موحّدة لمعالجة وتحميل فيديو واحد (تُستخدم للفيديوهات الجديدة وفيديوهات الأرشفة)
+    async def download_single_video(entry, is_archive=False):
+        nonlocal new_videos_found, archived_videos_found, time_limit_reached
+
+        v_id = entry['id']
+        video_link = entry['link']
+
+        if v_id in downloaded:
+            return "already_downloaded"
+
+        label_tag = "📦 [أرشفة]" if is_archive else "🔥 [فيديو جديد]"
+        print(f"{label_tag} معالجة: {entry['title']}")
+
+        MAX_ATTEMPTS = 10
+        video_done = False
+        final_status = "failed"
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            if (time.time() - script_start_time) > MAX_RUN_TIME:
+                time_limit_reached = True
+                return "time_limit"
+
+            # تجهيز طابور الاستقبال قبل الإرسال حتى لا يضيع أي رد سريع من البوت
+            bot_queue = asyncio.Queue()
+            active_queue_ref["queue"] = bot_queue
+
+            try:
+                sent_msg = await client.send_message(target_bot, video_link)
+            except Exception as e:
+                active_queue_ref["queue"] = None
+                print(f"❌ فشل إرسال الرابط للبوت ({target_bot}): {e}")
+                report_items.append(f"❌ <b>فشل إرسال الرابط إلى البوت:</b>\n<code>{str(e)}</code>\n🔗 {video_link}")
+                return "failed"
+
+            button_clicked = False
+            button_confirm_waiting = False
+            button_click_time = 0
+            button_msg_id = 0
+            button_msg_text = ""
+
+            download_started = False
+            last_activity_time = 0
+            probe_waiting = False
+            probe_sent_time = 0
+            probe_msg_id = 0
+            probe_forgot_count = 0
+
+            is_completed = False
+            should_retry = False
+            downloaded_quality = "غير معروفة"
+
+            info_waiting = False
+            info_start_time = 0
+            info_msg_id = 0
+
+            try:
+                while True:
+                    now_check = time.time()
+
+                    # 🛡️ شبكة الأمان لسقف الـ 5 ساعات (تعمل دائماً في كل حالات الانتظار)
+                    active_timeout = MAX_RUN_TIME - (now_check - script_start_time)
+                    timeout_reason = "max_run_time"
+
+                    if info_waiting:
+                        rem = 300 - (now_check - info_start_time)
+                        if rem < active_timeout:
+                            active_timeout = rem
+                            timeout_reason = "info"
+
+                    if button_confirm_waiting:
+                        rem = BUTTON_CONFIRM_TIMEOUT - (now_check - button_click_time)
+                        if rem < active_timeout:
+                            active_timeout = rem
+                            timeout_reason = "button"
+
+                    if download_started and not info_waiting and not button_confirm_waiting:
+                        if probe_waiting:
+                            rem = PROBE_RESPONSE_TIMEOUT - (now_check - probe_sent_time)
+                            if rem < active_timeout:
+                                active_timeout = rem
+                                timeout_reason = "probe_no_reply"
+                        else:
+                            rem = DOWNLOAD_PROBE_INTERVAL - (now_check - last_activity_time)
+                            if rem < active_timeout:
+                                active_timeout = rem
+                                timeout_reason = "download_probe"
+
+                    try:
+                        if active_timeout <= 0:
+                            if timeout_reason != "max_run_time" and not bot_queue.empty():
+                                message = bot_queue.get_nowait()
+                            else:
+                                raise asyncio.TimeoutError
+                        else:
+                            message = await asyncio.wait_for(bot_queue.get(), timeout=active_timeout)
+                    except asyncio.TimeoutError:
+                        if timeout_reason == "max_run_time":
+                            print("🛡️ تم بلوغ الحد الأقصى لوقت التشغيل (5 ساعات) أثناء الانتظار. إيقاف آمن لحفظ السجل وإرسال التقرير...")
+                            time_limit_reached = True
+                            is_completed = True
+                            video_done = True
+                            final_status = "time_limit"
+                            break
+                        elif timeout_reason == "info":
+                            print("⏰ مضت 5 دقائق دون أي استجابة بعد رسالة 'جلب المعلومات'. إرسال /restart وتجاوز الرابط...")
+                            await send_safe_message(target_bot, "/restart", add_signature=False)
+                            is_completed = True
+                            video_done = True
+                            report_items.append(f"❌ <b>فشل التحميل (تجاوز 5 دقائق دون استجابة بعد جلب المعلومات):</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                            break
+                        elif timeout_reason == "button":
+                            if attempt < MAX_ATTEMPTS:
+                                print(f"⚠️ الأزرار لم تستجب خلال {BUTTON_CONFIRM_TIMEOUT} ثانية (المحاولة {attempt}/{MAX_ATTEMPTS}). جاري إعادة إرسال الرابط للحصول على أزرار جديدة...")
+                                should_retry = True
+                                is_completed = True
+                                break
+                            else:
+                                is_completed = True
+                                video_done = True
+                                report_items.append(f"❌ <b>فشل التحميل بعد {MAX_ATTEMPTS} محاولات (الأزرار لا تستجيب بعد الضغط):</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                                print(f"❌ فشل نهائي دون حفظ في الأرشيف (الأزرار لا تستجيب): {entry['title']}")
+                                break
+                        elif timeout_reason == "download_probe":
+                            print(f"🔎 مضت {DOWNLOAD_PROBE_INTERVAL // 60} دقيقة دون وصول الفيديو. جاري إرسال نفس الرابط للتحقق من حالة التحميل...")
+                            try:
+                                probe_msg = await client.send_message(target_bot, video_link)
+                                probe_waiting = True
+                                probe_sent_time = time.time()
+                                probe_msg_id = probe_msg.id
+                            except Exception as probe_err:
+                                print(f"⚠️ تعذر إرسال رسالة التحقق للبوت: {probe_err}")
+                                last_activity_time = time.time()
+                            continue
+                        elif timeout_reason == "probe_no_reply":
+                            if attempt < MAX_ATTEMPTS:
+                                print(f"⚠️ لم يرد البوت على رسالة التحقق خلال {PROBE_RESPONSE_TIMEOUT} ثانية (المحاولة {attempt}/{MAX_ATTEMPTS}). إرسال /restart وإعادة المحاولة...")
+                                await send_safe_message(target_bot, "/restart", add_signature=False)
+                                should_retry = True
+                                is_completed = True
+                                break
+                            else:
+                                print(f"❌ لم يرد البوت على رسالة التحقق بعد {MAX_ATTEMPTS} محاولات. إرسال /restart وتجاوز الرابط...")
+                                await send_safe_message(target_bot, "/restart", add_signature=False)
+                                is_completed = True
+                                video_done = True
+                                report_items.append(f"❌ <b>فشل التحميل بعد {MAX_ATTEMPTS} محاولات (توقف البوت عن الاستجابة أثناء التحميل):</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                                break
+
+                    now = time.time()
+
+                    try:
+                        if message.id <= sent_msg.id:
+                            continue
+
+                        msg_text = (message.text or getattr(message, 'caption', '') or "").strip()
+
+                        # ✅ تأكيد استجابة البوت بعد ضغط زر الجودة (حذف الأزرار أو تعديل الرسالة أو إرسال رسالة جديدة)
+                        if button_confirm_waiting:
+                            if message.id > button_msg_id or (message.id == button_msg_id and (not message.buttons or msg_text != button_msg_text)):
+                                button_confirm_waiting = False
+                                download_started = True
+                                last_activity_time = now
+                                print("✅ تم تأكيد استجابة البوت لضغط الزر، والانتظار مستمر حتى اكتمال التحميل...")
+
+                        # ⏳ تأكيد البوت أن الفيديو لا يزال قيد التنزيل (رداً على رسالة التحقق)
+                        if "جاري تنزيل هذا الفيديو" in msg_text and "يرجى الانتظار" in msg_text:
+                            if probe_waiting:
+                                probe_waiting = False
+                                last_activity_time = now
+                                print("⏳ البوت أكد أن الفيديو لا يزال قيد التنزيل، مستمر بالانتظار...")
+                            elif download_started:
+                                last_activity_time = now
+                            continue
+
+                        # 🔄 في حال نسي البوت التحميل السابق وتجاوب مع رسالة التحقق كطلب جديد
+                        if probe_waiting and message.id > probe_msg_id:
+                            is_fresh_info = "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text
+                            is_fresh_buttons = bool(message.buttons)
+                            if is_fresh_info or is_fresh_buttons:
+                                probe_forgot_count += 1
+                                if probe_forgot_count > MAX_PROBE_RESTARTS:
+                                    is_completed = True
+                                    video_done = True
+                                    report_items.append(f"❌ <b>فشل التحميل (نسي البوت التحميل أكثر من {MAX_PROBE_RESTARTS} مرات متتالية):</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                                    print(f"❌ نسي البوت التحميل {probe_forgot_count} مرات، تجاوز الرابط: {entry['title']}")
+                                    break
+                                probe_waiting = False
+                                download_started = False
+                                button_clicked = False
+                                button_confirm_waiting = False
+                                print(f"🔄 البوت نسي التحميل السابق وبدأ من جديد (إعادة #{probe_forgot_count}/{MAX_PROBE_RESTARTS})...")
+
+                        if info_waiting:
+                            if message.id < info_msg_id:
+                                continue
+                            if message.id == info_msg_id and "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text:
+                                continue
+                            info_waiting = False
+
+                        # 🟢 1. النجاح التام عند وصول حقوق البوت مع الفيديو
+                        if "@botyoutubedownloadbot" in msg_text.lower():
+                            save_to_history(v_id)
+                            downloaded.add(v_id)
+                            if is_archive:
+                                archived_videos_found += 1
+                            else:
+                                new_videos_found += 1
+                            push_state["videos_since_last_push"] += 1
+                            is_completed = True
+                            video_done = True
+                            final_status = "success"
+                            print(f"✅ تم استلام الفيديو بنجاح ({downloaded_quality}): {entry['title']}")
+                            break
+
+                        # 🟢 2. كشف البث المباشر (مطابقة دقيقة للإيموجي والنص بالحرف)
+                        if "😐" in msg_text and "هذا البث المباشر على وشك أن يبدأ." in msg_text:
+                            save_to_history(v_id)
+                            downloaded.add(v_id)
+                            if is_archive:
+                                archived_videos_found += 1
+                            else:
+                                new_videos_found += 1
+                            push_state["videos_since_last_push"] += 1
+                            is_completed = True
+                            video_done = True
+                            final_status = "success"
+                            print(f"🟢 بث مباشر على وشك أن يبدأ (تم اعتباره ناجحاً ومكتملاً): {entry['title']}")
+                            break
+
+                        # 🔴 3. استثناء رسالة الحجم الكبير جداً
+                        if any(k in msg_text.lower() for k in ["حجمه كبير", "لا يمكن إرساله عبر التلغرام", "كبيرًا جدًا"]):
+                            save_to_history(v_id)
+                            downloaded.add(v_id)
+                            if is_archive:
+                                archived_videos_found += 1
+                            else:
+                                new_videos_found += 1
+                            push_state["videos_since_last_push"] += 1
+                            is_completed = True
+                            video_done = True
+                            final_status = "success"
+                            report_items.append(f"⚠️ <b>تم تحميل الفيديو ولكن حجمه كبير جداً:</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                            print(f"⚠️ حجم كبير جداً (تم استبعاده مستقبلاً): {entry['title']}")
+                            break
+
+                        # ⏳ 4. رسالة "الحصول على معلومات الفيديو، انتظر قليلاً."
+                        if "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text:
+                            if not info_waiting or message.id > info_msg_id:
+                                info_waiting = True
+                                info_start_time = now
+                                info_msg_id = message.id
+                                print("⏳ تم كشف رسالة 'الحصول على معلومات الفيديو، انتظر قليلاً.' -> تجميد ضغط الأزرار وبدء مؤقت الـ 5 دقائق...")
+                            continue
+
+                        # 🔄 5. خطأ "لم أتمكن من الحصول على معلومات"
+                        if "لم أتمكن من الحصول على معلومات" in msg_text:
+                            if attempt < MAX_ATTEMPTS:
+                                print(f"⚠️ فشل جلب المعلومات (المحاولة {attempt}/{MAX_ATTEMPTS}). جاري إعادة الإرسال...")
+                                should_retry = True
+                                is_completed = True
+                                break
+                            else:
+                                is_completed = True
+                                video_done = True
+                                report_items.append(f"❌ <b>فشل التحميل بعد {MAX_ATTEMPTS} محاولات (تعذر الحصول على معلومات):</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                                print(f"❌ فشل نهائي دون حفظ في الأرشيف: {entry['title']}")
+                                break
+
+                        # 🔴 6. كشف الفشل بحضور الإيموجيات (😐 أو 😑) أو عبارات الخطأ
+                        if '😐' in msg_text or '😑' in msg_text or "حدث خطأ، حاول تنزيل فيديو آخر أو استخدم البوت لاحقًا" in msg_text:
+                            is_completed = True
+                            video_done = True
+                            report_items.append(f"❌ <b>فشل التحميل من قِبل البوت:</b>\n📝 {entry['title']}\n🔗 {video_link}")
+                            print(f"❌ فشل التحميل دون حفظ في الأرشيف: {entry['title']}")
+                            break
+
+                        # 🔘 7. اختيار وضغط زر الجودة
+                        if not button_clicked and message.buttons and not info_waiting:
+                            detected_buttons = []
+                            valid_resolutions = [144, 240, 360, 480, 576, 640, 720, 854, 1080, 1440, 2160, 4320]
+
+                            for row in message.buttons:
+                                for btn in row:
+                                    btn_text = btn.text if btn.text else ""
+                                    match = re.search(r'(\d+)', btn_text)
+                                    if match:
+                                        num_val = int(match.group(1))
+                                        if num_val in valid_resolutions:
+                                            detected_buttons.append((num_val, btn))
+
+                            try:
+                                if detected_buttons:
+                                    detected_buttons.sort(key=lambda x: x[0], reverse=True)
+                                    highest_res, btn_to_click = detected_buttons[0]
+                                    downloaded_quality = f"{highest_res}p"
+                                    await btn_to_click.click()
+                                    print(f"🔘 تم ضغط زر الجودة ({downloaded_quality})، بانتظار تأكيد استجابة البوت ({BUTTON_CONFIRM_TIMEOUT} ثانية)...")
+                                else:
+                                    downloaded_quality = "زر تلقائي"
+                                    await message.click(0)
+                                    print(f"🔘 تم اختيار أول زر احتياطياً، بانتظار تأكيد استجابة البوت ({BUTTON_CONFIRM_TIMEOUT} ثانية)...")
+                            except Exception as click_err:
+                                print(f"⚠️ تنبيه أثناء ضغط الزر (سيتم التحقق خلال {BUTTON_CONFIRM_TIMEOUT} ثانية): {click_err}")
+
+                            button_clicked = True
+                            button_confirm_waiting = True
+                            button_click_time = time.time()
+                            button_msg_id = message.id
+                            button_msg_text = msg_text
+
+                    except Exception as loop_err:
+                        print(f"⚠️ تنبيه أثناء معالجة رسالة البوت: {loop_err}")
+
+                    if is_completed:
+                        break
+            finally:
+                active_queue_ref["queue"] = None
+
+            if time_limit_reached:
+                return "time_limit"
+
+            if should_retry:
+                await asyncio.sleep(3)
+                continue
+
+            if video_done:
+                break
+
+        # ☁️ رفع تلقائي دوري لـ history.txt كل AUTO_PUSH_INTERVAL فيديو جديد
+        if push_state["videos_since_last_push"] >= AUTO_PUSH_INTERVAL:
+            print(f"☁️ [رفع تلقائي دوري] تم حفظ {push_state['videos_since_last_push']} فيديو جديد، جاري الرفع إلى GitHub...")
+            pushed = await push_history_to_github_async(trigger_label="رفع تلقائي دوري", notify_empty=False)
+            if pushed:
+                downloaded.update(get_downloaded_links())
+                downloaded.difference_update(removed_history_ids)
+                push_state["videos_since_last_push"] = 0
+
+        return final_status
+
     try:
+        # ================= المرحلة الأولى: فحص الفيديوهات الجديدة لجميع القنوات (الأولوية القصوى) =================
         for idx, channel_line in enumerate(channels, 1):
-            if new_videos_found >= MAX_VIDEOS_PER_RUN or time_limit_reached or quota_exceeded:
+            if (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN or time_limit_reached or quota_exceeded:
                 break
 
             channel_id = extract_channel_id_from_line(channel_line)
@@ -886,335 +1513,198 @@ async def main():
                     time_limit_reached = True
                     break
 
-                if new_videos_found >= MAX_VIDEOS_PER_RUN: break
+                if (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN:
+                    break
 
-                v_id = entry['id']
-                video_link = entry['link']
+                if entry['id'] in downloaded:
+                    continue
 
-                if v_id in downloaded: continue
-
-                print(f"🔥 [فيديو جديد] معالجة: {entry['title']}")
-
-                MAX_ATTEMPTS = 10
-                video_done = False
-
-                for attempt in range(1, MAX_ATTEMPTS + 1):
-                    if (time.time() - script_start_time) > MAX_RUN_TIME:
-                        time_limit_reached = True
-                        break
-
-                    # تجهيز طابور الاستقبال قبل الإرسال حتى لا يضيع أي رد سريع من البوت
-                    bot_queue = asyncio.Queue()
-                    active_queue_ref["queue"] = bot_queue
-
-                    try:
-                        sent_msg = await client.send_message(target_bot, video_link)
-                    except Exception as e:
-                        active_queue_ref["queue"] = None
-                        print(f"❌ فشل إرسال الرابط للبوت ({target_bot}): {e}")
-                        report_items.append(f"❌ <b>فشل إرسال الرابط إلى البوت:</b>\n<code>{str(e)}</code>\n🔗 {video_link}")
-                        break
-
-                    button_clicked = False
-                    button_confirm_waiting = False
-                    button_click_time = 0
-                    button_msg_id = 0
-                    button_msg_text = ""
-
-                    download_started = False
-                    last_activity_time = 0
-                    probe_waiting = False
-                    probe_sent_time = 0
-                    probe_msg_id = 0
-                    probe_forgot_count = 0
-
-                    is_completed = False
-                    should_retry = False
-                    downloaded_quality = "غير معروفة"
-
-                    info_waiting = False
-                    info_start_time = 0
-                    info_msg_id = 0
-
-                    try:
-                        while True:
-                            now_check = time.time()
-
-                            # 🛡️ شبكة الأمان لسقف الـ 5 ساعات (تعمل دائماً في كل حالات الانتظار)
-                            active_timeout = MAX_RUN_TIME - (now_check - script_start_time)
-                            timeout_reason = "max_run_time"
-
-                            if info_waiting:
-                                rem = 300 - (now_check - info_start_time)
-                                if rem < active_timeout:
-                                    active_timeout = rem
-                                    timeout_reason = "info"
-
-                            if button_confirm_waiting:
-                                rem = BUTTON_CONFIRM_TIMEOUT - (now_check - button_click_time)
-                                if rem < active_timeout:
-                                    active_timeout = rem
-                                    timeout_reason = "button"
-
-                            if download_started and not info_waiting and not button_confirm_waiting:
-                                if probe_waiting:
-                                    rem = PROBE_RESPONSE_TIMEOUT - (now_check - probe_sent_time)
-                                    if rem < active_timeout:
-                                        active_timeout = rem
-                                        timeout_reason = "probe_no_reply"
-                                else:
-                                    rem = DOWNLOAD_PROBE_INTERVAL - (now_check - last_activity_time)
-                                    if rem < active_timeout:
-                                        active_timeout = rem
-                                        timeout_reason = "download_probe"
-
-                            try:
-                                if active_timeout <= 0:
-                                    if timeout_reason != "max_run_time" and not bot_queue.empty():
-                                        message = bot_queue.get_nowait()
-                                    else:
-                                        raise asyncio.TimeoutError
-                                else:
-                                    message = await asyncio.wait_for(bot_queue.get(), timeout=active_timeout)
-                            except asyncio.TimeoutError:
-                                if timeout_reason == "max_run_time":
-                                    print("🛡️ تم بلوغ الحد الأقصى لوقت التشغيل (5 ساعات) أثناء الانتظار. إيقاف آمن لحفظ السجل وإرسال التقرير...")
-                                    time_limit_reached = True
-                                    is_completed = True
-                                    video_done = True
-                                    break
-                                elif timeout_reason == "info":
-                                    print("⏰ مضت 5 دقائق دون أي استجابة بعد رسالة 'جلب المعلومات'. إرسال /restart وتجاوز الرابط...")
-                                    await send_safe_message(target_bot, "/restart")
-                                    is_completed = True
-                                    video_done = True
-                                    report_items.append(f"❌ <b>فشل التحميل (تجاوز 5 دقائق دون استجابة بعد جلب المعلومات):</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                    break
-                                elif timeout_reason == "button":
-                                    if attempt < MAX_ATTEMPTS:
-                                        print(f"⚠️ الأزرار لم تستجب خلال {BUTTON_CONFIRM_TIMEOUT} ثانية (المحاولة {attempt}/{MAX_ATTEMPTS}). جاري إعادة إرسال الرابط للحصول على أزرار جديدة...")
-                                        should_retry = True
-                                        is_completed = True
-                                        break
-                                    else:
-                                        is_completed = True
-                                        video_done = True
-                                        report_items.append(f"❌ <b>فشل التحميل بعد {MAX_ATTEMPTS} محاولات (الأزرار لا تستجيب بعد الضغط):</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                        print(f"❌ فشل نهائي دون حفظ في الأرشيف (الأزرار لا تستجيب): {entry['title']}")
-                                        break
-                                elif timeout_reason == "download_probe":
-                                    print(f"🔎 مضت {DOWNLOAD_PROBE_INTERVAL // 60} دقيقة دون وصول الفيديو. جاري إرسال نفس الرابط للتحقق من حالة التحميل...")
-                                    try:
-                                        probe_msg = await client.send_message(target_bot, video_link)
-                                        probe_waiting = True
-                                        probe_sent_time = time.time()
-                                        probe_msg_id = probe_msg.id
-                                    except Exception as probe_err:
-                                        print(f"⚠️ تعذر إرسال رسالة التحقق للبوت: {probe_err}")
-                                        last_activity_time = time.time()
-                                    continue
-                                elif timeout_reason == "probe_no_reply":
-                                    if attempt < MAX_ATTEMPTS:
-                                        print(f"⚠️ لم يرد البوت على رسالة التحقق خلال {PROBE_RESPONSE_TIMEOUT} ثانية (المحاولة {attempt}/{MAX_ATTEMPTS}). إرسال /restart وإعادة المحاولة...")
-                                        await send_safe_message(target_bot, "/restart")
-                                        should_retry = True
-                                        is_completed = True
-                                        break
-                                    else:
-                                        print(f"❌ لم يرد البوت على رسالة التحقق بعد {MAX_ATTEMPTS} محاولات. إرسال /restart وتجاوز الرابط...")
-                                        await send_safe_message(target_bot, "/restart")
-                                        is_completed = True
-                                        video_done = True
-                                        report_items.append(f"❌ <b>فشل التحميل بعد {MAX_ATTEMPTS} محاولات (توقف البوت عن الاستجابة أثناء التحميل):</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                        break
-
-                            now = time.time()
-
-                            try:
-                                if message.id <= sent_msg.id:
-                                    continue
-
-                                msg_text = (message.text or getattr(message, 'caption', '') or "").strip()
-
-                                # ✅ تأكيد استجابة البوت بعد ضغط زر الجودة (حذف الأزرار أو تعديل الرسالة أو إرسال رسالة جديدة)
-                                if button_confirm_waiting:
-                                    if message.id > button_msg_id or (message.id == button_msg_id and (not message.buttons or msg_text != button_msg_text)):
-                                        button_confirm_waiting = False
-                                        download_started = True
-                                        last_activity_time = now
-                                        print("✅ تم تأكيد استجابة البوت لضغط الزر، والانتظار مستمر حتى اكتمال التحميل...")
-
-                                # ⏳ تأكيد البوت أن الفيديو لا يزال قيد التنزيل (رداً على رسالة التحقق)
-                                if "جاري تنزيل هذا الفيديو" in msg_text and "يرجى الانتظار" in msg_text:
-                                    if probe_waiting:
-                                        probe_waiting = False
-                                        last_activity_time = now
-                                        print("⏳ البوت أكد أن الفيديو لا يزال قيد التنزيل، مستمر بالانتظار...")
-                                    elif download_started:
-                                        last_activity_time = now
-                                    continue
-
-                                # 🔄 في حال نسي البوت التحميل السابق وتجاوب مع رسالة التحقق كطلب جديد
-                                if probe_waiting and message.id > probe_msg_id:
-                                    is_fresh_info = "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text
-                                    is_fresh_buttons = bool(message.buttons)
-                                    if is_fresh_info or is_fresh_buttons:
-                                        probe_forgot_count += 1
-                                        if probe_forgot_count > MAX_PROBE_RESTARTS:
-                                            is_completed = True
-                                            video_done = True
-                                            report_items.append(f"❌ <b>فشل التحميل (نسي البوت التحميل أكثر من {MAX_PROBE_RESTARTS} مرات متتالية):</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                            print(f"❌ نسي البوت التحميل {probe_forgot_count} مرات، تجاوز الرابط: {entry['title']}")
-                                            break
-                                        probe_waiting = False
-                                        download_started = False
-                                        button_clicked = False
-                                        button_confirm_waiting = False
-                                        print(f"🔄 البوت نسي التحميل السابق وبدأ من جديد (إعادة #{probe_forgot_count}/{MAX_PROBE_RESTARTS})...")
-
-                                if info_waiting:
-                                    if message.id < info_msg_id:
-                                        continue
-                                    if message.id == info_msg_id and "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text:
-                                        continue
-                                    info_waiting = False
-
-                                # 🟢 1. النجاح التام عند وصول حقوق البوت مع الفيديو
-                                if "@botyoutubedownloadbot" in msg_text.lower():
-                                    save_to_history(v_id)
-                                    downloaded.add(v_id)
-                                    new_videos_found += 1
-                                    push_state["videos_since_last_push"] += 1
-                                    is_completed = True
-                                    video_done = True
-                                    print(f"✅ تم استلام الفيديو بنجاح ({downloaded_quality}): {entry['title']}")
-                                    break
-
-                                # 🟢 2. كشف البث المباشر (مطابقة دقيقة للإيموجي والنص بالحرف)
-                                if "😐" in msg_text and "هذا البث المباشر على وشك أن يبدأ." in msg_text:
-                                    save_to_history(v_id)
-                                    downloaded.add(v_id)
-                                    new_videos_found += 1
-                                    push_state["videos_since_last_push"] += 1
-                                    is_completed = True
-                                    video_done = True
-                                    print(f"🟢 بث مباشر على وشك أن يبدأ (تم اعتباره ناجحاً ومكتملاً): {entry['title']}")
-                                    break
-
-                                # 🔴 3. استثناء رسالة الحجم الكبير جداً
-                                if any(k in msg_text.lower() for k in ["حجمه كبير", "لا يمكن إرساله عبر التلغرام", "كبيرًا جدًا"]):
-                                    save_to_history(v_id)
-                                    downloaded.add(v_id)
-                                    new_videos_found += 1
-                                    push_state["videos_since_last_push"] += 1
-                                    is_completed = True
-                                    video_done = True
-                                    report_items.append(f"⚠️ <b>تم تحميل الفيديو ولكن حجمه كبير جداً:</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                    print(f"⚠️ حجم كبير جداً (تم استبعاده مستقبلاً): {entry['title']}")
-                                    break
-
-                                # ⏳ 4. رسالة "الحصول على معلومات الفيديو، انتظر قليلاً."
-                                if "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text:
-                                    if not info_waiting or message.id > info_msg_id:
-                                        info_waiting = True
-                                        info_start_time = now
-                                        info_msg_id = message.id
-                                        print("⏳ تم كشف رسالة 'الحصول على معلومات الفيديو، انتظر قليلاً.' -> تجميد ضغط الأزرار وبدء مؤقت الـ 5 دقائق...")
-                                    continue
-
-                                # 🔄 5. خطأ "لم أتمكن من الحصول على معلومات"
-                                if "لم أتمكن من الحصول على معلومات" in msg_text:
-                                    if attempt < MAX_ATTEMPTS:
-                                        print(f"⚠️ فشل جلب المعلومات (المحاولة {attempt}/{MAX_ATTEMPTS}). جاري إعادة الإرسال...")
-                                        should_retry = True
-                                        is_completed = True
-                                        break
-                                    else:
-                                        is_completed = True
-                                        video_done = True
-                                        report_items.append(f"❌ <b>فشل التحميل بعد {MAX_ATTEMPTS} محاولات (تعذر الحصول على معلومات):</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                        print(f"❌ فشل نهائي دون حفظ في الأرشيف: {entry['title']}")
-                                        break
-
-                                # 🔴 6. كشف الفشل بحضور الإيموجيات (😐 أو 😑) أو عبارات الخطأ
-                                if '😐' in msg_text or '😑' in msg_text or "حدث خطأ، حاول تنزيل فيديو آخر أو استخدم البوت لاحقًا" in msg_text:
-                                    is_completed = True
-                                    video_done = True
-                                    report_items.append(f"❌ <b>فشل التحميل من قِبل البوت:</b>\n📝 {entry['title']}\n🔗 {video_link}")
-                                    print(f"❌ فشل التحميل دون حفظ في الأرشيف: {entry['title']}")
-                                    break
-
-                                # 🔘 7. اختيار وضغط زر الجودة
-                                if not button_clicked and message.buttons and not info_waiting:
-                                    detected_buttons = []
-                                    valid_resolutions = [144, 240, 360, 480, 576, 640, 720, 854, 1080, 1440, 2160, 4320]
-
-                                    for row in message.buttons:
-                                        for btn in row:
-                                            btn_text = btn.text if btn.text else ""
-                                            match = re.search(r'(\d+)', btn_text)
-                                            if match:
-                                                num_val = int(match.group(1))
-                                                if num_val in valid_resolutions:
-                                                    detected_buttons.append((num_val, btn))
-
-                                    try:
-                                        if detected_buttons:
-                                            detected_buttons.sort(key=lambda x: x[0], reverse=True)
-                                            highest_res, btn_to_click = detected_buttons[0]
-                                            downloaded_quality = f"{highest_res}p"
-                                            await btn_to_click.click()
-                                            print(f"🔘 تم ضغط زر الجودة ({downloaded_quality})، بانتظار تأكيد استجابة البوت ({BUTTON_CONFIRM_TIMEOUT} ثانية)...")
-                                        else:
-                                            downloaded_quality = "زر تلقائي"
-                                            await message.click(0)
-                                            print(f"🔘 تم اختيار أول زر احتياطياً، بانتظار تأكيد استجابة البوت ({BUTTON_CONFIRM_TIMEOUT} ثانية)...")
-                                    except Exception as click_err:
-                                        print(f"⚠️ تنبيه أثناء ضغط الزر (سيتم التحقق خلال {BUTTON_CONFIRM_TIMEOUT} ثانية): {click_err}")
-
-                                    button_clicked = True
-                                    button_confirm_waiting = True
-                                    button_click_time = time.time()
-                                    button_msg_id = message.id
-                                    button_msg_text = msg_text
-
-                            except Exception as loop_err:
-                                print(f"⚠️ تنبيه أثناء معالجة رسالة البوت: {loop_err}")
-
-                            if is_completed:
-                                break
-                    finally:
-                        active_queue_ref["queue"] = None
-
-                    if time_limit_reached:
-                        break
-
-                    if should_retry:
-                        await asyncio.sleep(3)
-                        continue
-
-                    if video_done:
-                        break
+                await download_single_video(entry, is_archive=False)
 
                 if time_limit_reached:
                     break
 
-                # ☁️ رفع تلقائي دوري لـ history.txt كل AUTO_PUSH_INTERVAL فيديو جديد
-                if push_state["videos_since_last_push"] >= AUTO_PUSH_INTERVAL:
-                    print(f"☁️ [رفع تلقائي دوري] تم حفظ {push_state['videos_since_last_push']} فيديو جديد، جاري الرفع إلى GitHub...")
-                    pushed = await push_history_to_github_async(trigger_label="رفع تلقائي دوري", notify_empty=False)
-                    if pushed:
-                        downloaded.update(get_downloaded_links())
-                        downloaded.difference_update(removed_history_ids)
-                        push_state["videos_since_last_push"] = 0
-
                 await asyncio.sleep(2)
+
+        # ================= المرحلة الثانية: الأرشفة بالتقسيط للقنوات المطلوبة يدوياً =================
+        archive_queue = read_archive_queue_file()
+        if (
+            archive_queue
+            and not time_limit_reached
+            and not quota_exceeded
+            and (new_videos_found + archived_videos_found) < MAX_VIDEOS_PER_RUN
+            and archived_videos_found < ARCHIVE_MAX_TOTAL_PER_RUN
+        ):
+            print(f"\n📦 [مرحلة الأرشفة بالتقسيط] بدء معالجة {len(archive_queue)} قناة في طابور الأرشفة...")
+
+            for a_idx, archive_line in enumerate(archive_queue, 1):
+                if (
+                    time_limit_reached
+                    or quota_exceeded
+                    or (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN
+                    or archived_videos_found >= ARCHIVE_MAX_TOTAL_PER_RUN
+                ):
+                    break
+
+                channel_id = extract_channel_id_from_line(archive_line)
+                if channel_id in session_removed_archive_ids or archive_line in session_removed_archive_ids:
+                    print(f"🛑 تم تخطي القناة الملغاة من الأرشفة أثناء التشغيل: {channel_id}")
+                    continue
+
+                remaining_total_archive = min(
+                    ARCHIVE_MAX_TOTAL_PER_RUN - archived_videos_found,
+                    MAX_VIDEOS_PER_RUN - (new_videos_found + archived_videos_found)
+                )
+                remaining_for_channel = min(ARCHIVE_BATCH_PER_CHANNEL, remaining_total_archive)
+                if remaining_for_channel <= 0:
+                    break
+
+                print(f"\n📦 [أرشفة {a_idx}/{len(archive_queue)}] فحص صفحات القناة {channel_id} (حصة الدورة: {remaining_for_channel} فيديو)...")
+
+                uploads_playlist_id = ('UU' + channel_id[2:]) if channel_id.startswith('UC') else channel_id
+                batch_entries = []
+                batch_seen_ids = set()
+                next_page_token = None
+                seen_tokens = set()
+                pages_fetched = 0
+                reached_end = False
+                fetch_error = False
+
+                while pages_fetched < MAX_ARCHIVE_PAGES_PER_CHANNEL:
+                    if (time.time() - script_start_time) > MAX_RUN_TIME:
+                        time_limit_reached = True
+                        break
+
+                    api_url = (
+                        f"https://www.googleapis.com/youtube/v3/playlistItems"
+                        f"?part=snippet&playlistId={uploads_playlist_id}&maxResults=50&key={youtube_api_key}"
+                    )
+                    if next_page_token:
+                        api_url += f"&pageToken={urllib.parse.quote(next_page_token, safe='')}"
+
+                    try:
+                        req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
+                        loop = asyncio.get_running_loop()
+                        json_bytes = await loop.run_in_executor(None, lambda url=api_url: urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read())
+                        api_data = json.loads(json_bytes.decode('utf-8'))
+                        pages_fetched += 1
+                    except urllib.error.HTTPError as http_err:
+                        err_body = ""
+                        try:
+                            err_body = http_err.read().decode('utf-8', errors='ignore')
+                        except Exception:
+                            pass
+
+                        if http_err.code == 403 and any(k in err_body for k in ("quotaExceeded", "dailyLimitExceeded")):
+                            quota_exceeded = True
+                            quota_stopped_at = f"[أرشفة] {channel_id}"
+                            print(f"🛑 تم استنفاد حصة YouTube API اليومية أثناء أرشفة القناة {channel_id}. إيقاف فوري!")
+                            break
+
+                        print(f"❌ خطأ HTTP أثناء أرشفة القناة ({channel_id}): {http_err}")
+                        failed_channels_list.append(f"• <b>[أرشفة]</b> {format_channel_link(archive_line, channel_id)}\n  ↳ السبب: <code>{http_err}</code>")
+                        fetch_error = True
+                        break
+                    except Exception as api_error:
+                        print(f"❌ خطأ أثناء أرشفة القناة ({channel_id}): {api_error}")
+                        failed_channels_list.append(f"• <b>[أرشفة]</b> {format_channel_link(archive_line, channel_id)}\n  ↳ السبب: <code>{api_error}</code>")
+                        fetch_error = True
+                        break
+
+                    items = api_data.get('items', [])
+                    cutoff_mid_page = False
+                    for item in items:
+                        snippet = item.get('snippet', {})
+                        video_id = snippet.get('resourceId', {}).get('videoId')
+                        title = snippet.get('title', 'محتوى بدون عنوان')
+                        if video_id and video_id not in downloaded and video_id not in batch_seen_ids:
+                            if len(batch_entries) >= remaining_for_channel:
+                                cutoff_mid_page = True
+                                break
+                            batch_seen_ids.add(video_id)
+                            batch_entries.append({
+                                'title': title,
+                                'id': video_id,
+                                'link': f"https://www.youtube.com/watch?v={video_id}"
+                            })
+
+                    if cutoff_mid_page:
+                        break
+
+                    next_page_token = api_data.get('nextPageToken')
+                    if not next_page_token:
+                        reached_end = True
+                        break
+
+                    if len(batch_entries) >= remaining_for_channel:
+                        break
+
+                    if next_page_token in seen_tokens:
+                        break
+                    seen_tokens.add(next_page_token)
+
+                if quota_exceeded or time_limit_reached:
+                    break
+                if fetch_error:
+                    continue
+
+                if not batch_entries:
+                    if reached_end:
+                        current_archive = [l for l in read_archive_queue_file() if extract_channel_id_from_line(l) != channel_id]
+                        write_archive_queue_file(current_archive)
+                        pending_removed_archive_ids.add(channel_id)
+                        completed_archive_channels.append(channel_id)
+                        archive_queue_dirty = True
+                        print(f"🏁 [أرشفة] اكتملت أرشفة القناة بالكامل وتمت إزالتها من الطابور: {channel_id}")
+                    continue
+
+                print(f"📦 [أرشفة] تم تجهيز {len(batch_entries)} فيديو قديم من القناة {channel_id} (بعد فحص {pages_fetched} صفحة).")
+                all_batch_succeeded = True
+                processed_in_batch = 0
+
+                for entry in batch_entries:
+                    if (
+                        time_limit_reached
+                        or channel_id in session_removed_archive_ids
+                        or (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN
+                        or archived_videos_found >= ARCHIVE_MAX_TOTAL_PER_RUN
+                    ):
+                        break
+
+                    res = await download_single_video(entry, is_archive=True)
+                    processed_in_batch += 1
+                    if res not in ("success", "already_downloaded"):
+                        all_batch_succeeded = False
+
+                    if time_limit_reached:
+                        break
+
+                    await asyncio.sleep(2)
+
+                if (
+                    reached_end
+                    and all_batch_succeeded
+                    and processed_in_batch == len(batch_entries)
+                    and not time_limit_reached
+                    and channel_id not in session_removed_archive_ids
+                ):
+                    current_archive = [l for l in read_archive_queue_file() if extract_channel_id_from_line(l) != channel_id]
+                    write_archive_queue_file(current_archive)
+                    pending_removed_archive_ids.add(channel_id)
+                    completed_archive_channels.append(channel_id)
+                    archive_queue_dirty = True
+                    print(f"🏁 [أرشفة] اكتملت أرشفة القناة بالكامل وتمت إزالتها من الطابور: {channel_id}")
+
     finally:
         # ☁️ حفظ ختامي مضمون حتى عند انتهاء الوقت أو نفاد الحصة أو حدوث خطأ مفاجئ
         print("☁️ [حفظ ختامي] جاري التأكد من رفع آخر نسخة من history.txt إلى GitHub...")
         pushed = await push_history_to_github_async(trigger_label="رفع ختامي تلقائي", notify_empty=False)
         if pushed:
             push_state["videos_since_last_push"] = 0
+
+        if archive_queue_dirty:
+            print(f"☁️ [حفظ ختامي] جاري رفع تحديث طابور الأرشفة {ARCHIVE_QUEUE_FILE} إلى GitHub...")
+            await push_archive_queue_to_github_async(trigger_label="تحديث طابور الأرشفة (ختامي)")
 
     # 📊 صياغة وإرسال التقرير الإحصائي الشامل
     if quota_exceeded:
@@ -1224,6 +1714,8 @@ async def main():
     else:
         status_msg = "بنجاح كامل"
 
+    remaining_archive_count = len(read_archive_queue_file())
+
     detailed_summary = (
         f"📊 <b>تقرير تفصيلي لإنهاء الدورة ({status_msg}):</b>\n\n"
         f"📋 إجمالي القنوات في القائمة: <code>{len(channels)}</code>\n"
@@ -1231,10 +1723,19 @@ async def main():
         f"❌ قنوات فشلت (روابط خاطئة أو مشاكل ID): <code>{failed_channels}</code>\n"
         f"🔥 فيديوهات جديدة تم إرسالها ومعالجتها: <code>{new_videos_found}</code>"
     )
-    if quota_exceeded:
-        remaining_channels = len(channels) - successful_channels - failed_channels
+    if archived_videos_found > 0 or completed_archive_channels or remaining_archive_count > 0:
         detailed_summary += (
-            f"\n🛑 توقف عند القناة: <code>{quota_stopped_at}</code>"
+            f"\n📦 فيديوهات قديمة تم أرشفتها بالتقسيط: <code>{archived_videos_found}</code>"
+            f"\n⏳ قنوات متبقية في طابور الأرشفة: <code>{remaining_archive_count}</code>"
+        )
+        if completed_archive_channels:
+            done_links = "\n".join(f"• https://www.youtube.com/channel/{cid}" for cid in completed_archive_channels)
+            detailed_summary += f"\n🏁 <b>قنوات اكتملت أرشفتها بالكامل ({len(completed_archive_channels)}):</b>\n{done_links}"
+
+    if quota_exceeded:
+        remaining_channels = max(0, len(channels) - successful_channels - failed_channels)
+        detailed_summary += (
+            f"\n🛑 توقف عند: <code>{quota_stopped_at}</code>"
             f"\n⏸️ قنوات لم تُفحص بسبب نفاد الحصة: <code>{remaining_channels}</code>"
         )
 
