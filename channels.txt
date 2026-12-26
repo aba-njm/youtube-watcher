@@ -854,7 +854,6 @@ https://www.youtube.com/feeds/videos.xml?channel_id=UC6XP9uAGkWpZQ1mPaDO9DAA
 https://www.youtube.com/feeds/videos.xml?channel_id=UCUrc9JiosdwdNaY5SrvLQLQ
 https://www.youtube.com/feeds/videos.xml?channel_id=UCEJ6ZNKKLrTmiEgAoD3mWdg
 https://www.youtube.com/feeds/videos.xml?channel_id=UCylWeGiD8qKGMgebtnJ7bBw
-https://www.youtube.com/feeds/videos.xml?channel_id=UC6a2bcanvdU_DjpXIYPl3Vw
 https://www.youtube.com/feeds/videos.xml?channel_id=UCj5x-NapVSQ56adG0QzuQHw
 https://www.youtube.com/feeds/videos.xml?channel_id=UCpO_ZN8hyahE1mqKCyoJlVw
 https://www.youtube.com/feeds/videos.xml?channel_id=UCnzybxrZuWFDhrxiGT8ZcAA
