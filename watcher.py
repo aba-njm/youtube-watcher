@@ -3,6 +3,8 @@ import asyncio
 import json
 import time
 import re  # مكتبة الريجكس لاستخراج الأرقام الصافية وتجاوز الإيموجيات
+import shutil
+import tempfile
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -88,7 +90,7 @@ def parse_entity(val):
     return val_str
 
 def extract_channel_id_from_line(channel_line):
-    """استخراج معرّف القناة من سطر في channels.txt أو archive_queue.txt بنفس المنطق الأصلي"""
+    """استخراج معرّف القناة من سطر في channels.txt أو archive_queue.txt"""
     channel_id_match = re.search(r'channel_id=([A-Za-z0-9_-]+)', channel_line)
     if channel_id_match:
         return channel_id_match.group(1)
@@ -344,6 +346,7 @@ pending_removed_channel_ids = set()
 session_removed_channel_ids = set()
 pending_removed_archive_ids = set()
 session_removed_archive_ids = set()
+removed_small_archive_ids = set()
 script_sent_msg_ids = set()
 
 def get_downloaded_links():
@@ -424,59 +427,134 @@ async def send_safe_message(entity, text, parse_mode='html', reply_to=None, add_
         print(f"❌ خطأ غير متوقع أثناء الإرسال إلى {entity}: {e}")
     return False
 
+def _sync_file_to_github_sync(filename, merge_callback, commit_msg, max_retries=4):
+    """
+    مزامنة ورفع ملف واحد إلى origin/main عبر git worktree مؤقت معزول فوق أحدث FETCH_HEAD مباشرة.
+    يمنع أخطاء non-fast-forward وتضارب الملفات المحلية والنسخ السطحية (shallow clone) بشكل نهائي.
+    """
+    last_err = ""
+    for attempt in range(1, max_retries + 1):
+        subprocess.run(["git", "worktree", "prune"], capture_output=True, text=True)
+
+        fetch_res = subprocess.run(
+            ["git", "fetch", "--depth=1", "origin", "main"],
+            capture_output=True, text=True
+        )
+        if fetch_res.returncode != 0:
+            last_err = (fetch_res.stderr or fetch_res.stdout or "git fetch failed").strip()
+            if attempt < max_retries:
+                time.sleep(1.5 * attempt)
+                continue
+            raise Exception(last_err)
+
+        rev_res = subprocess.run(
+            ["git", "rev-parse", "FETCH_HEAD"],
+            capture_output=True, text=True
+        )
+        if rev_res.returncode != 0:
+            raise Exception((rev_res.stderr or "failed to resolve FETCH_HEAD").strip())
+        remote_sha = rev_res.stdout.strip()
+
+        wt_parent = tempfile.mkdtemp(prefix="yt_git_sync_")
+        wt_dir = os.path.join(wt_parent, "wt")
+        try:
+            wt_add = subprocess.run(
+                ["git", "worktree", "add", "--force", "--detach", wt_dir, remote_sha],
+                capture_output=True, text=True
+            )
+            if wt_add.returncode != 0:
+                raise Exception((wt_add.stderr or wt_add.stdout or "git worktree add failed").strip())
+
+            remote_file_path = os.path.join(wt_dir, filename)
+            remote_content = None
+            if os.path.exists(remote_file_path):
+                with open(remote_file_path, 'r', encoding='utf-8') as rf:
+                    remote_content = rf.read()
+
+            merged_content, meta = merge_callback(remote_content)
+
+            with open(remote_file_path, 'w', encoding='utf-8') as wf:
+                wf.write(merged_content)
+            with open(filename, 'w', encoding='utf-8') as lf:
+                lf.write(merged_content)
+
+            add_res = subprocess.run(
+                ["git", "-C", wt_dir, "add", "--", filename],
+                capture_output=True, text=True
+            )
+            if add_res.returncode != 0:
+                raise Exception((add_res.stderr or add_res.stdout or "git add failed").strip())
+
+            diff_res = subprocess.run(
+                ["git", "-C", wt_dir, "diff", "--cached", "--quiet"],
+                capture_output=True, text=True
+            )
+            if diff_res.returncode == 0:
+                return ("no_changes", meta)
+
+            commit_res = subprocess.run(
+                [
+                    "git", "-C", wt_dir,
+                    "-c", "user.email=actions@github.com",
+                    "-c", "user.name=GitHub Actions",
+                    "commit", "-m", commit_msg
+                ],
+                capture_output=True, text=True
+            )
+            if commit_res.returncode != 0:
+                raise Exception((commit_res.stderr or commit_res.stdout or "git commit failed").strip())
+
+            push_res = subprocess.run(
+                ["git", "-C", wt_dir, "push", "origin", "HEAD:main"],
+                capture_output=True, text=True
+            )
+            if push_res.returncode == 0:
+                return ("pushed", meta)
+
+            last_err = (push_res.stderr or push_res.stdout or "git push failed").strip()
+            if attempt < max_retries and any(
+                k in last_err for k in ("non-fast-forward", "fetch first", "rejected", "cannot lock ref", "failed to push")
+            ):
+                time.sleep(1.5 * attempt)
+                continue
+            raise Exception(last_err)
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", wt_dir], capture_output=True, text=True)
+            shutil.rmtree(wt_parent, ignore_errors=True)
+            subprocess.run(["git", "worktree", "prune"], capture_output=True, text=True)
+
+    raise Exception(last_err or "تعذر الرفع إلى GitHub بعد عدة محاولات")
+
 async def push_history_to_github_async(trigger_label="تعديل السجل", notify_empty=True, notify_entity=None):
     target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
-            clean_and_sort_history()
-
-            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
-            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
-
-            subprocess.run(["git", "fetch", "origin", "main"], check=False)
-            try:
-                remote_history = subprocess.check_output(
-                    ["git", "show", "origin/main:history.txt"],
-                    stderr=subprocess.DEVNULL, text=True
-                )
-                remote_ids = {line.strip() for line in remote_history.splitlines() if line.strip()}
+            def merge_history(remote_content):
+                remote_ids = {line.strip() for line in remote_content.splitlines() if line.strip()} if remote_content else set()
                 local_ids = get_downloaded_links()
                 all_ids = sorted(list((remote_ids.union(local_ids)) - removed_history_ids))
-                with open('history.txt', 'w', encoding='utf-8') as f:
-                    for vid in all_ids:
-                        f.write(vid + '\n')
-            except Exception:
-                pass
+                merged_text = ("\n".join(all_ids) + "\n") if all_ids else ""
+                return merged_text, len(all_ids)
 
-            subprocess.run(["git", "add", "history.txt"], check=True)
-            commit_res = subprocess.run(
-                ["git", "commit", "-m", "🤖 تحديث فوري ومنظم لسجل الفيديوهات [skip ci]"],
-                capture_output=True, text=True
+            loop = asyncio.get_running_loop()
+            status, _ = await loop.run_in_executor(
+                None,
+                _sync_file_to_github_sync,
+                "history.txt",
+                merge_history,
+                "🤖 تحديث فوري ومنظم لسجل الفيديوهات [skip ci]"
             )
+            removed_history_ids.clear()
 
-            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
-                removed_history_ids.clear()
+            if status == "no_changes":
                 print("ℹ️ السجل على GitHub محدث ومفرز سلفاً ولا توجد تغييرات جديدة.")
                 if notify_empty:
                     await send_safe_message(target_notify, f"ℹ️ <b>{trigger_label}:</b> لا توجد تغييرات جديدة لرفعها، السجل محدث سلفاً.")
                 return True
 
-            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-            if push_res.returncode == 0:
-                removed_history_ids.clear()
-                print(f"🚀 [{trigger_label}] تم تنظيف السجل، فرزه أبجدياً، ورفعه بنجاح إلى GitHub!")
-                await send_safe_message(target_notify, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع سجل <code>history.txt</code> بنجاح إلى GitHub!")
-                return True
-            else:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
-                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-                if push_retry.returncode == 0:
-                    removed_history_ids.clear()
-                    await send_safe_message(target_notify, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع السجل بنجاح إلى GitHub بعد حل التنسيق!")
-                    return True
-                else:
-                    raise Exception(push_retry.stderr)
-
+            print(f"🚀 [{trigger_label}] تم تنظيف السجل، فرزه أبجدياً، ورفعه بنجاح إلى GitHub!")
+            await send_safe_message(target_notify, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع سجل <code>history.txt</code> بنجاح إلى GitHub!")
+            return True
         except Exception as e:
             err_msg = f"⚠️ <b>[{trigger_label}] تعذر الرفع الفوري لسجل history.txt إلى GitHub:</b>\n<code>{str(e)}</code>"
             print(err_msg)
@@ -487,16 +565,8 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
     target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
-            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
-            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
-
-            subprocess.run(["git", "fetch", "origin", "main"], check=False)
-            try:
-                remote_channels_raw = subprocess.check_output(
-                    ["git", "show", "origin/main:channels.txt"],
-                    stderr=subprocess.DEVNULL, text=True
-                )
-                remote_lines = [line.strip() for line in remote_channels_raw.splitlines() if line.strip()]
+            def merge_channels(remote_content):
+                remote_lines = [line.strip() for line in remote_content.splitlines() if line.strip()] if remote_content else []
                 local_lines = read_channels_file()
 
                 merged_lines = []
@@ -518,34 +588,21 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
                         seen_ids.add(cid)
                         merged_lines.append(format_new_channel_line(cid) if cid.startswith('UC') else line)
 
-                write_channels_file(merged_lines)
-            except Exception:
-                pass
+                merged_text = ("\n".join(merged_lines) + "\n") if merged_lines else ""
+                return merged_text, len(merged_lines)
 
-            subprocess.run(["git", "add", "channels.txt"], check=True)
-            commit_res = subprocess.run(
-                ["git", "commit", "-m", "🤖 تحديث قائمة القنوات channels.txt [skip ci]"],
-                capture_output=True, text=True
+            loop = asyncio.get_running_loop()
+            status, _ = await loop.run_in_executor(
+                None,
+                _sync_file_to_github_sync,
+                "channels.txt",
+                merge_channels,
+                "🤖 تحديث قائمة القنوات channels.txt [skip ci]"
             )
-
-            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
-                pending_removed_channel_ids.clear()
-                return True
-
-            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-            if push_res.returncode == 0:
-                pending_removed_channel_ids.clear()
+            pending_removed_channel_ids.clear()
+            if status == "pushed":
                 print(f"🚀 [{trigger_label}] تم رفع تحديث channels.txt بنجاح إلى GitHub!")
-                return True
-            else:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
-                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-                if push_retry.returncode == 0:
-                    pending_removed_channel_ids.clear()
-                    return True
-                else:
-                    raise Exception(push_retry.stderr)
-
+            return True
         except Exception as e:
             err_msg = f"⚠️ <b>[{trigger_label}] تعذر رفع تحديث channels.txt إلى GitHub:</b>\n<code>{str(e)}</code>"
             print(err_msg)
@@ -556,65 +613,44 @@ async def push_archive_queue_to_github_async(trigger_label="تحديث طابو�
     target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
-            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
-            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+            def merge_archive_queue(remote_content):
+                remote_lines = [line.strip() for line in remote_content.splitlines() if line.strip()] if remote_content else []
+                local_lines = read_archive_queue_file()
 
-            subprocess.run(["git", "fetch", "origin", "main"], check=False)
-            local_lines = read_archive_queue_file()
-            try:
-                remote_raw = subprocess.check_output(
-                    ["git", "show", f"origin/main:{ARCHIVE_QUEUE_FILE}"],
-                    stderr=subprocess.DEVNULL, text=True
-                )
-                remote_lines = [line.strip() for line in remote_raw.splitlines() if line.strip()]
-            except Exception:
-                remote_lines = []
+                merged_lines = []
+                seen_ids = set()
 
-            merged_lines = []
-            seen_ids = set()
+                for line in remote_lines:
+                    cid = extract_channel_id_from_line(line)
+                    if cid in pending_removed_archive_ids or line in pending_removed_archive_ids:
+                        continue
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        merged_lines.append(format_new_channel_line(cid) if cid.startswith('UC') else line)
 
-            for line in remote_lines:
-                cid = extract_channel_id_from_line(line)
-                if cid in pending_removed_archive_ids or line in pending_removed_archive_ids:
-                    continue
-                if cid not in seen_ids:
-                    seen_ids.add(cid)
-                    merged_lines.append(line)
+                for line in local_lines:
+                    cid = extract_channel_id_from_line(line)
+                    if cid in pending_removed_archive_ids or line in pending_removed_archive_ids:
+                        continue
+                    if cid not in seen_ids:
+                        seen_ids.add(cid)
+                        merged_lines.append(format_new_channel_line(cid) if cid.startswith('UC') else line)
 
-            for line in local_lines:
-                cid = extract_channel_id_from_line(line)
-                if cid in pending_removed_archive_ids or line in pending_removed_archive_ids:
-                    continue
-                if cid not in seen_ids:
-                    seen_ids.add(cid)
-                    merged_lines.append(line)
+                merged_text = ("\n".join(merged_lines) + "\n") if merged_lines else ""
+                return merged_text, len(merged_lines)
 
-            write_archive_queue_file(merged_lines)
-
-            subprocess.run(["git", "add", ARCHIVE_QUEUE_FILE], check=True)
-            commit_res = subprocess.run(
-                ["git", "commit", "-m", f"🤖 تحديث طابور الأرشفة {ARCHIVE_QUEUE_FILE} [skip ci]"],
-                capture_output=True, text=True
+            loop = asyncio.get_running_loop()
+            status, _ = await loop.run_in_executor(
+                None,
+                _sync_file_to_github_sync,
+                ARCHIVE_QUEUE_FILE,
+                merge_archive_queue,
+                f"🤖 تحديث طابور الأرشفة {ARCHIVE_QUEUE_FILE} [skip ci]"
             )
-
-            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
-                pending_removed_archive_ids.clear()
-                return True
-
-            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-            if push_res.returncode == 0:
-                pending_removed_archive_ids.clear()
+            pending_removed_archive_ids.clear()
+            if status == "pushed":
                 print(f"🚀 [{trigger_label}] تم رفع تحديث {ARCHIVE_QUEUE_FILE} بنجاح إلى GitHub!")
-                return True
-            else:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
-                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-                if push_retry.returncode == 0:
-                    pending_removed_archive_ids.clear()
-                    return True
-                else:
-                    raise Exception(push_retry.stderr)
-
+            return True
         except Exception as e:
             err_msg = f"⚠️ <b>[{trigger_label}] تعذر رفع تحديث {ARCHIVE_QUEUE_FILE} إلى GitHub:</b>\n<code>{str(e)}</code>"
             print(err_msg)
@@ -622,24 +658,34 @@ async def push_archive_queue_to_github_async(trigger_label="تحديث طابو�
             return False
 
 async def push_auto_archive_state_to_github_async():
-    """رفع ملف حالة صفحات الأرشفة التلقائية auto_archive_state.json إلى GitHub"""
+    """دمج ورفع ملف حالة صفحات الأرشفة التلقائية auto_archive_state.json إلى GitHub"""
     async with git_push_lock:
         try:
-            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
-            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+            def merge_state(remote_content):
+                remote_dict = {}
+                if remote_content:
+                    try:
+                        parsed = json.loads(remote_content)
+                        if isinstance(parsed, dict):
+                            remote_dict = parsed
+                    except Exception:
+                        pass
+                local_dict = read_auto_archive_state()
+                merged = dict(remote_dict)
+                merged.update(local_dict)
+                for cid in removed_small_archive_ids:
+                    merged.pop(cid, None)
+                return json.dumps(merged, ensure_ascii=False, indent=2) + "\n", len(merged)
 
-            subprocess.run(["git", "add", AUTO_ARCHIVE_STATE_FILE], check=True)
-            commit_res = subprocess.run(
-                ["git", "commit", "-m", f"🤖 تحديث حالة صفحات القنوات الصغيرة {AUTO_ARCHIVE_STATE_FILE} [skip ci]"],
-                capture_output=True, text=True
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None,
+                _sync_file_to_github_sync,
+                AUTO_ARCHIVE_STATE_FILE,
+                merge_state,
+                f"🤖 تحديث حالة صفحات القنوات الصغيرة {AUTO_ARCHIVE_STATE_FILE} [skip ci]"
             )
-            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
-                return True
-
-            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-            if push_res.returncode != 0:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
-                subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            removed_small_archive_ids.clear()
             return True
         except Exception as e:
             print(f"⚠️ تعذر رفع {AUTO_ARCHIVE_STATE_FILE}: {e}")
@@ -649,33 +695,21 @@ async def push_auto_archived_to_github_async():
     """دمج ورفع سجل القنوات المكتملة أرشفتها auto_archived.txt إلى GitHub"""
     async with git_push_lock:
         try:
-            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
-            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+            def merge_auto_archived(remote_content):
+                remote_ids = {extract_channel_id_from_line(l) for l in remote_content.splitlines() if l.strip()} if remote_content else set()
+                local_ids = read_auto_archived_file()
+                all_ids = sorted(list(remote_ids.union(local_ids)))
+                merged_text = ("\n".join(all_ids) + "\n") if all_ids else ""
+                return merged_text, len(all_ids)
 
-            subprocess.run(["git", "fetch", "origin", "main"], check=False)
-            local_ids = read_auto_archived_file()
-            try:
-                remote_raw = subprocess.check_output(
-                    ["git", "show", f"origin/main:{AUTO_ARCHIVED_FILE}"],
-                    stderr=subprocess.DEVNULL, text=True
-                )
-                remote_ids = {extract_channel_id_from_line(l) for l in remote_raw.splitlines() if l.strip()}
-            except Exception:
-                remote_ids = set()
-
-            write_auto_archived_file(remote_ids.union(local_ids))
-            subprocess.run(["git", "add", AUTO_ARCHIVED_FILE], check=True)
-            commit_res = subprocess.run(
-                ["git", "commit", "-m", f"🤖 تحديث سجل القنوات المؤرشفة {AUTO_ARCHIVED_FILE} [skip ci]"],
-                capture_output=True, text=True
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                None,
+                _sync_file_to_github_sync,
+                AUTO_ARCHIVED_FILE,
+                merge_auto_archived,
+                f"🤖 تحديث سجل القنوات المؤرشفة {AUTO_ARCHIVED_FILE} [skip ci]"
             )
-            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
-                return True
-
-            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-            if push_res.returncode != 0:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
-                subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
             return True
         except Exception as e:
             print(f"⚠️ تعذر رفع {AUTO_ARCHIVED_FILE}: {e}")
@@ -687,45 +721,31 @@ async def push_quota_to_github_async():
     delta = quota_state["unsynced_delta"]
     async with git_push_lock:
         try:
-            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
-            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+            def merge_quota(remote_content):
+                remote_used = 0
+                if remote_content:
+                    try:
+                        remote_data = json.loads(remote_content)
+                        if remote_data.get("date") == today:
+                            remote_used = int(remote_data.get("used", 0))
+                    except Exception:
+                        pass
+                else:
+                    local_data = read_quota_file()
+                    remote_used = local_data.get("used", 0)
+                new_total_used = remote_used + delta
+                return json.dumps({"date": today, "used": new_total_used}, ensure_ascii=False, indent=2) + "\n", new_total_used
 
-            subprocess.run(["git", "fetch", "origin", "main"], check=False)
-            remote_used = 0
-            try:
-                remote_raw = subprocess.check_output(
-                    ["git", "show", f"origin/main:{QUOTA_FILE}"],
-                    stderr=subprocess.DEVNULL, text=True
-                )
-                remote_data = json.loads(remote_raw)
-                if remote_data.get("date") == today:
-                    remote_used = int(remote_data.get("used", 0))
-            except Exception:
-                local_data = read_quota_file()
-                remote_used = local_data.get("used", 0)
-
-            new_total_used = remote_used + delta
-            write_quota_file(today, new_total_used)
-
-            subprocess.run(["git", "add", QUOTA_FILE], check=True)
-            commit_res = subprocess.run(
-                ["git", "commit", "-m", f"🤖 تحديث استهلاك نقاط API ({new_total_used}/{DAILY_QUOTA_LIMIT}) [skip ci]"],
-                capture_output=True, text=True
+            loop = asyncio.get_running_loop()
+            _, new_total_used = await loop.run_in_executor(
+                None,
+                _sync_file_to_github_sync,
+                QUOTA_FILE,
+                merge_quota,
+                "🤖 تحديث استهلاك نقاط API [skip ci]"
             )
-            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
-                quota_state["unsynced_delta"] = 0
-                return new_total_used
-
-            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-            if push_res.returncode == 0:
-                quota_state["unsynced_delta"] = 0
-                return new_total_used
-            else:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
-                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
-                if push_retry.returncode == 0:
-                    quota_state["unsynced_delta"] = 0
-                return new_total_used
+            quota_state["unsynced_delta"] = 0
+            return new_total_used
         except Exception as e:
             print(f"⚠️ تعذر رفع {QUOTA_FILE}: {e}")
             local_data = read_quota_file()
@@ -748,7 +768,7 @@ async def main():
     AUTO_ARCHIVE_MAX_VIDEOS = 250
     MAX_ARCHIVE_PAGES_PER_CHANNEL = 200
 
-    print("🚀 بدء التشغيل بدعم الأحداث الفورية والأرشفة الكاملة (يدوياً) + صفحة/دورة للقنوات الصغيرة...")
+    print("🚀 بدء التشغيل بدعم الأحداث الفورية والمزامنة المعزولة مع GitHub والأرشفة الكاملة/التلقائية...")
 
     if not youtube_api_key or not target_bot or not second_account:
         print("❌ خطأ حرج: لم يتم العثور على بعض المتغيرات السرية في البيئة!")
@@ -875,6 +895,7 @@ async def main():
                     archive_changed = True
                 if in_auto:
                     auto_archive_state.pop(cid, None)
+                    removed_small_archive_ids.add(cid)
                     write_auto_archive_state(auto_archive_state)
                     auto_archive_state_dirty = True
 
@@ -886,6 +907,10 @@ async def main():
                 print(f"🛑 [إلغاء أرشفة] تمت إزالة {len(removed_items)} قناة من الأرشفة.")
                 if not is_startup:
                     await push_archive_queue_to_github_async(trigger_label="إلغاء أرشفة قناة", notify_entity=reply_target)
+
+            if auto_archive_state_dirty and not is_startup:
+                await push_auto_archive_state_to_github_async()
+                auto_archive_state_dirty = False
 
             parts = []
             if removed_items:
@@ -931,14 +956,14 @@ async def main():
                     already_queued.append((cid, title))
                     continue
 
-                entry_line = f"https://www.youtube.com/channel/{cid}"
+                entry_line = format_new_channel_line(cid)
                 current_archive.append(entry_line)
                 existing_archive_ids.add(cid)
                 pending_removed_archive_ids.discard(cid)
                 session_removed_archive_ids.discard(cid)
-                # إذا كانت في طابور القنوات الصغيرة، نزيلها منه لأن الأرشفة اليدوية ستؤرشفها بالكامل
                 if cid in auto_archive_state:
                     auto_archive_state.pop(cid, None)
+                    removed_small_archive_ids.add(cid)
                     write_auto_archive_state(auto_archive_state)
                     auto_archive_state_dirty = True
                 added_items.append((cid, title))
@@ -1005,12 +1030,13 @@ async def main():
                 channels.append(formatted_line)
                 added_items.append((cid, title, formatted_line))
 
+            push_ok = True
             if added_items:
                 write_channels_file(current_lines)
                 channels_changed = True
                 print(f"➕ [إضافة قناة] تمت إضافة {len(added_items)} قناة جديدة إلى channels.txt.")
                 if not is_startup:
-                    await push_channels_to_github_async(trigger_label="إضافة قناة", notify_entity=reply_target)
+                    push_ok = await push_channels_to_github_async(trigger_label="إضافة قناة", notify_entity=reply_target)
 
             parts = []
             if added_items:
@@ -1018,7 +1044,8 @@ async def main():
                     f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}\n  ↳ الصيغة المحفوظة: <code>{fmt}</code>"
                     for cid, title, fmt in added_items
                 )
-                parts.append(f"➕ <b>تمت إضافة {len(added_items)} قناة إلى <code>channels.txt</code> بنجاح:</b>\n{lines_txt}")
+                sync_note = " (وتم رفعها إلى GitHub)" if (push_ok and not is_startup) else ""
+                parts.append(f"➕ <b>تمت إضافة {len(added_items)} قناة إلى <code>channels.txt</code>{sync_note}:</b>\n{lines_txt}")
             if already_exists:
                 ex_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in already_exists)
                 parts.append(f"ℹ️ <b>قنوات موجودة مسبقاً:</b>\n{ex_txt}")
@@ -1670,6 +1697,7 @@ async def main():
                     and channel_id not in session_removed_archive_ids
                 ):
                     auto_archive_state[channel_id] = page2_token
+                    removed_small_archive_ids.discard(channel_id)
                     write_auto_archive_state(auto_archive_state)
                     auto_archive_state_dirty = True
                     auto_queued_small_channels.append((channel_id, total_results))
@@ -1856,6 +1884,7 @@ async def main():
                     write_auto_archived_file(auto_archived_set)
                     if channel_id in auto_archive_state:
                         auto_archive_state.pop(channel_id, None)
+                        removed_small_archive_ids.add(channel_id)
                         write_auto_archive_state(auto_archive_state)
                         auto_archive_state_dirty = True
                     completed_archive_channels.append(channel_id)
@@ -1883,12 +1912,14 @@ async def main():
                     or channel_id in session_removed_channel_ids
                 ):
                     auto_archive_state.pop(channel_id, None)
+                    removed_small_archive_ids.add(channel_id)
                     write_auto_archive_state(auto_archive_state)
                     auto_archive_state_dirty = True
                     continue
 
                 if not page_token:
                     auto_archive_state.pop(channel_id, None)
+                    removed_small_archive_ids.add(channel_id)
                     write_auto_archive_state(auto_archive_state)
                     auto_archive_state_dirty = True
                     continue
@@ -1959,12 +1990,14 @@ async def main():
                 if not page_interrupted and channel_id not in session_removed_archive_ids:
                     if next_token_after:
                         auto_archive_state[channel_id] = next_token_after
+                        removed_small_archive_ids.discard(channel_id)
                         write_auto_archive_state(auto_archive_state)
                         auto_archive_state_dirty = True
                         print(f"➡️ [قناة صغيرة] تم حفظ الصفحة التالية للقناة {channel_id} للدورة القادمة.")
                     else:
                         if page_all_succeeded:
                             auto_archive_state.pop(channel_id, None)
+                            removed_small_archive_ids.add(channel_id)
                             write_auto_archive_state(auto_archive_state)
                             auto_archived_set.add(channel_id)
                             write_auto_archived_file(auto_archived_set)
