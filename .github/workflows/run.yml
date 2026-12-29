@@ -19,7 +19,7 @@ jobs:
     - name: جلب ملفات الكود
       uses: actions/checkout@v4
       with:
-        fetch-depth: 0
+        fetch-depth: 1
 
     - name: تثبيت بايثون
       uses: actions/setup-python@v5
@@ -30,6 +30,7 @@ jobs:
       run: pip install -r requirements.txt
 
     - name: تشغيل السكربت المراقب
+      id: run-script
       env:
         API_ID: ${{ secrets.API_ID }}
         API_HASH: ${{ secrets.API_HASH }}
@@ -40,19 +41,50 @@ jobs:
       run: python watcher.py
 
     - name: Save and Commit History
+      if: always() && steps.run-script.outcome != 'skipped'
       run: |
-        git config --local user.email "actions@github.com"
-        git config --local user.name "GitHub Actions"
+        set -euo pipefail
+        WT_PARENT="$(mktemp -d)"
+        WT_DIR="$WT_PARENT/wt"
+        cleanup() {
+          git worktree remove --force "$WT_DIR" 2>/dev/null || true
+          rm -rf "$WT_PARENT"
+          git worktree prune 2>/dev/null || true
+        }
+        trap cleanup EXIT
 
-        # 1. جلب التحديثات الأخيرة من المستودع
-        git fetch origin main || true
-
-        # 2. دمج المحتوى مع النسخة الموجودة في GitHub وإزالة التكرار
         touch history.txt
-        git show origin/main:history.txt >> history.txt 2>/dev/null || true
-        sort -u history.txt -o history.txt
+        for attempt in 1 2 3; do
+          git fetch --depth=1 origin main
+          REMOTE_SHA="$(git rev-parse FETCH_HEAD)"
 
-        # 3. حفظ التغييرات والرفع مع التعامل مع تعارضات الدمج تلقائياً
-        git add history.txt
-        git commit -m "🤖 تحديث سجل الفيديوهات المحملة تلقائياً [skip ci]" || echo "لا توجد تغييرات للحفظ"
-        git push origin HEAD:main || (git pull origin main --rebase -X ours && git push origin HEAD:main)
+          git worktree remove --force "$WT_DIR" 2>/dev/null || true
+          rm -rf "$WT_DIR"
+          git worktree prune 2>/dev/null || true
+          git worktree add --force --detach "$WT_DIR" "$REMOTE_SHA"
+
+          if [ -f "$WT_DIR/history.txt" ]; then
+            { cat "$WT_DIR/history.txt"; printf '\n'; cat history.txt; }
+          else
+            cat history.txt
+          fi | sed 's/\r$//; s/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' | LC_ALL=C sort -u > "$WT_DIR/history.txt.tmp"
+          mv "$WT_DIR/history.txt.tmp" "$WT_DIR/history.txt"
+
+          git -C "$WT_DIR" add -- history.txt
+          if git -C "$WT_DIR" diff --cached --quiet; then
+            echo "✅ السجل على GitHub محدث بالفعل ولا توجد تغييرات جديدة."
+            exit 0
+          fi
+
+          git -C "$WT_DIR" -c user.email="actions@github.com" -c user.name="GitHub Actions" \
+            commit -m "🤖 تحديث سجل الفيديوهات المحملة تلقائياً [skip ci]"
+
+          if git -C "$WT_DIR" push origin HEAD:main; then
+            echo "🚀 تم رفع تحديث history.txt بنجاح إلى GitHub!"
+            exit 0
+          fi
+
+          echo "⚠️ تعارض مؤقت أثناء الرفع (المحاولة $attempt/3)، إعادة المحاولة..."
+          sleep 2
+        done
+        exit 1
