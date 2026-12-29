@@ -7,12 +7,76 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import subprocess  # لتنفيذ أوامر git المباشرة داخل GitHub Actions
+from datetime import datetime, timezone, timedelta
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.errors import RPCError
 
 # توقيع خاص لتمييز الرسائل المرسلة من السكربت وتجاهل أي أوامر بداخلها
 SCRIPT_SIGNATURE = "🤖 [YT-SCRIPT]"
+
+# إعدادات ملفات التتبع وحصة الـ API
+ARCHIVE_QUEUE_FILE = 'archive_queue.txt'
+AUTO_ARCHIVE_STATE_FILE = 'auto_archive_state.json'
+AUTO_ARCHIVED_FILE = 'auto_archived.txt'
+QUOTA_FILE = 'quota_usage.json'
+DAILY_QUOTA_LIMIT = 10000
+
+# عدّاد نقاط الـ API للدورة الحالية (يُجمع في الذاكرة ويُدمج مع GitHub في نهاية الدورة)
+quota_state = {"session_total": 0, "unsynced_delta": 0}
+
+def get_youtube_quota_date_str():
+    """إرجاع تاريخ اليوم بتوقيت المحيط الهادئ (Pacific Time) وهو توقيت تصفير حصة YouTube API"""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return datetime.now(timezone(timedelta(hours=-8))).strftime("%Y-%m-%d")
+
+def add_quota_usage(points=1):
+    """تسجيل استهلاك نقاط YouTube API"""
+    quota_state["session_total"] += points
+    quota_state["unsynced_delta"] += points
+
+def read_quota_file():
+    """قراءة ملف استهلاك الـ API اليومي مع التصفير التلقائي عند تغيّر اليوم"""
+    today = get_youtube_quota_date_str()
+    if not os.path.exists(QUOTA_FILE):
+        return {"date": today, "used": 0}
+    try:
+        with open(QUOTA_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if data.get("date") != today:
+            return {"date": today, "used": 0}
+        return {"date": today, "used": int(data.get("used", 0))}
+    except Exception:
+        return {"date": today, "used": 0}
+
+def write_quota_file(date_str, used_points):
+    """كتابة ملف استهلاك الـ API اليومي"""
+    with open(QUOTA_FILE, 'w', encoding='utf-8') as f:
+        json.dump({"date": date_str, "used": int(used_points)}, f, ensure_ascii=False, indent=2)
+
+def read_auto_archive_state():
+    """قراءة حالة صفحات الأرشفة التلقائية للقنوات الصغيرة {channel_id: nextPageToken}"""
+    if not os.path.exists(AUTO_ARCHIVE_STATE_FILE):
+        return {}
+    try:
+        with open(AUTO_ARCHIVE_STATE_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def write_auto_archive_state(state_dict):
+    """كتابة حالة صفحات الأرشفة التلقائية للقنوات الصغيرة"""
+    with open(AUTO_ARCHIVE_STATE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(state_dict, f, ensure_ascii=False, indent=2)
 
 # --- دالة مساعدة لتحويل المعرفات ---
 def parse_entity(val):
@@ -41,20 +105,8 @@ def format_channel_link(channel_line, channel_id):
         return channel_line
     return f"<code>{channel_line}</code>"
 
-def format_new_channel_line(channel_id, existing_lines):
-    """تنسيق القناة الجديدة تلقائياً بنفس صيغة باقي الروابط الموجودة في channels.txt"""
-    for line in existing_lines:
-        clean = line.strip()
-        if not clean:
-            continue
-        m_param = re.match(r'^(.*channel_id=)(UC[A-Za-z0-9_-]+)(.*)$', clean)
-        if m_param:
-            return f"{m_param.group(1)}{channel_id}{m_param.group(3)}"
-        m_path = re.match(r'^(.*channel/)(UC[A-Za-z0-9_-]+)(.*)$', clean)
-        if m_path:
-            return f"{m_path.group(1)}{channel_id}{m_path.group(3)}"
-        if re.fullmatch(r'UC[A-Za-z0-9_-]+', clean):
-            return channel_id
+def format_new_channel_line(channel_id, existing_lines=None):
+    """تنسيق القناة دائماً بصيغة رابط القناة المباشر"""
     return f"https://www.youtube.com/channel/{channel_id}"
 
 def is_report_message(msg):
@@ -91,7 +143,7 @@ def is_remove_channel_command(text):
     return text.startswith(("حذف قنوات", "حذف قناة", "إزالة قنوات", "ازالة قنوات", "إزالة قناة", "ازالة قناة", "مسح قنوات", "مسح قناة"))
 
 def is_archive_channel_command(text):
-    """التحقق مما إذا كانت الرسالة أمر أرشفة قناة بالكامل بالتقسيط"""
+    """التحقق مما إذا كانت الرسالة أمر أرشفة قناة بالكامل بدون تقسيط"""
     return text.startswith((
         "أرشفة قنوات", "ارشفة قنوات", "أرشفة قناة", "ارشفة قناة",
         "أرشف قنوات", "ارشف قنوات", "أرشف قناة", "ارشف قناة",
@@ -113,14 +165,12 @@ def extract_youtube_ids(text):
     ids = []
     seen = set()
 
-    # 1. استخراج المعرّف من روابط يوتيوب (watch, youtu.be, shorts, live, embed)
     url_pattern = r'(?:youtube\.com/watch\?(?:[^&\s]*&)*v=|youtu\.be/|youtube\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{11})'
     for match in re.findall(url_pattern, text):
         if match not in seen:
             seen.add(match)
             ids.append(match)
 
-    # 2. دعم لصق الـ ID مباشرة (في سطر مستقل أو بعد الأمر مباشرة)
     cmd_prefixes = ("إلغاء التجاهل", "الغاء التجاهل", "إلغاء تجاهل", "الغاء تجاهل", "حذف من السجل", "تجاهل")
     for line in text.splitlines():
         clean_line = line.strip()
@@ -182,7 +232,6 @@ def _resolve_channel_id_sync(raw_input, api_key):
     """تحويل رابط القناة أو اليوزر (@handle / /c/ / /user/) إلى معرّف UC تلقائياً"""
     cleaned = raw_input.strip().rstrip('/')
 
-    # 1. إذا كان الرابط يحتوي مسبقاً على معرّف UC
     m_param = re.search(r'channel_id=(UC[A-Za-z0-9_-]+)', cleaned)
     if m_param:
         return m_param.group(1), ""
@@ -192,7 +241,6 @@ def _resolve_channel_id_sync(raw_input, api_key):
     if re.fullmatch(r'UC[A-Za-z0-9_-]{15,}', cleaned):
         return cleaned, ""
 
-    # 2. محاولة التحويل عبر YouTube API إذا كان يوزر (@handle)
     handle = None
     if cleaned.startswith('@'):
         handle = cleaned[1:]
@@ -207,6 +255,7 @@ def _resolve_channel_id_sync(raw_input, api_key):
             encoded_handle = urllib.parse.quote(handle_unquoted, safe='')
             api_url = f"https://www.googleapis.com/youtube/v3/channels?part=id,snippet&forHandle={encoded_handle}&key={api_key}"
             req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
+            add_quota_usage(1)
             data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode('utf-8'))
             items = data.get('items', [])
             if items:
@@ -214,7 +263,6 @@ def _resolve_channel_id_sync(raw_input, api_key):
         except Exception:
             pass
 
-    # 3. محاولة التحويل عبر YouTube API للروابط القديمة (/user/...)
     m_user = re.search(r'youtube\.com/user/([^/?&#\s]+)', cleaned, re.IGNORECASE)
     if m_user and api_key:
         try:
@@ -222,6 +270,7 @@ def _resolve_channel_id_sync(raw_input, api_key):
             encoded_user = urllib.parse.quote(user_unquoted, safe='')
             api_url = f"https://www.googleapis.com/youtube/v3/channels?part=id,snippet&forUsername={encoded_user}&key={api_key}"
             req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
+            add_quota_usage(1)
             data = json.loads(urllib.request.urlopen(req, timeout=15).read().decode('utf-8'))
             items = data.get('items', [])
             if items:
@@ -229,7 +278,6 @@ def _resolve_channel_id_sync(raw_input, api_key):
         except Exception:
             pass
 
-    # 4. طريقة احتياطية بجلب صفحة القناة مباشرة (تدعم /c/ واليوزرات حتى عند نفاد حصة API)
     try:
         if cleaned.startswith('@'):
             page_url = f"https://www.youtube.com/{cleaned}"
@@ -288,26 +336,22 @@ youtube_api_key = os.environ.get('YOUTUBE_API_KEY', '')
 target_bot = parse_entity(os.environ.get('TARGET_BOT', ''))
 second_account = parse_entity(os.environ.get('SECOND_ACCOUNT', ''))
 
-ARCHIVE_QUEUE_FILE = 'archive_queue.txt'
-
 # ----------------------------------------------------------------------
 client = TelegramClient(StringSession(session_string), api_id, api_hash)
 git_push_lock = asyncio.Lock()
-removed_history_ids = set()  # معرّفات فيديوهات محذوفة يدوياً لضمان عدم عودتها أثناء الدمج مع GitHub
-pending_removed_channel_ids = set()  # معرّفات قنوات محذوفة يدوياً بانتظار المزامنة مع GitHub
-session_removed_channel_ids = set()  # معرّفات قنوات محذوفة خلال الدورة الحالية لتخطيها فوراً
-pending_removed_archive_ids = set()  # معرّفات قنوات أرشفة محذوفة/مكتملة بانتظار المزامنة مع GitHub
-session_removed_archive_ids = set()  # معرّفات قنوات أرشفة تم إلغاؤها خلال الدورة الحالية لتخطيها فوراً
-script_sent_msg_ids = set()  # معرّفات الرسائل التي أرسلها السكربت نفسه لتفادي التقاطها كأوامر
+removed_history_ids = set()
+pending_removed_channel_ids = set()
+session_removed_channel_ids = set()
+pending_removed_archive_ids = set()
+session_removed_archive_ids = set()
+script_sent_msg_ids = set()
 
 def get_downloaded_links():
-    """جلب الروابط المحملة سلفاً بدون تكرار"""
     if not os.path.exists('history.txt'): return set()
     with open('history.txt', 'r', encoding='utf-8') as f:
         return {line.strip() for line in f if line.strip()}
 
 def clean_and_sort_history():
-    """حذف التكرار وفرز الملف أبجدياً ثم كتابته من جديد"""
     downloaded_set = get_downloaded_links()
     sorted_links = sorted(list(downloaded_set))
     with open('history.txt', 'w', encoding='utf-8') as f:
@@ -316,13 +360,11 @@ def clean_and_sort_history():
     return downloaded_set
 
 def save_to_history(video_id):
-    """إضافة فيديو جديد بنهاية الملف مباشرة لتخفيف الضغط على القرص (الفرز يتم عند البداية وعند الرفع)"""
     removed_history_ids.discard(video_id)
     with open('history.txt', 'a', encoding='utf-8') as f:
         f.write(video_id + '\n')
 
 def remove_from_history(video_ids):
-    """حذف معرّفات محددة من السجل المحلي history.txt"""
     to_remove = set(video_ids)
     downloaded_set = get_downloaded_links() - to_remove
     sorted_links = sorted(list(downloaded_set))
@@ -332,33 +374,39 @@ def remove_from_history(video_ids):
     return downloaded_set
 
 def read_channels_file():
-    """قراءة سطور channels.txt"""
     if not os.path.exists('channels.txt'): return []
     with open('channels.txt', 'r', encoding='utf-8') as f:
         return [line.strip() for line in f if line.strip()]
 
 def write_channels_file(lines):
-    """كتابة سطور channels.txt"""
     with open('channels.txt', 'w', encoding='utf-8') as f:
         for line in lines:
             if line.strip():
                 f.write(line.strip() + '\n')
 
 def read_archive_queue_file():
-    """قراءة سطور طابور الأرشفة archive_queue.txt"""
     if not os.path.exists(ARCHIVE_QUEUE_FILE): return []
     with open(ARCHIVE_QUEUE_FILE, 'r', encoding='utf-8') as f:
         return [line.strip() for line in f if line.strip()]
 
 def write_archive_queue_file(lines):
-    """كتابة سطور طابور الأرشفة archive_queue.txt"""
     with open(ARCHIVE_QUEUE_FILE, 'w', encoding='utf-8') as f:
         for line in lines:
             if line.strip():
                 f.write(line.strip() + '\n')
 
+def read_auto_archived_file():
+    if not os.path.exists(AUTO_ARCHIVED_FILE): return set()
+    with open(AUTO_ARCHIVED_FILE, 'r', encoding='utf-8') as f:
+        return {extract_channel_id_from_line(line) for line in f if line.strip()}
+
+def write_auto_archived_file(ids_set):
+    with open(AUTO_ARCHIVED_FILE, 'w', encoding='utf-8') as f:
+        for cid in sorted(list(ids_set)):
+            if cid.strip():
+                f.write(cid.strip() + '\n')
+
 async def send_safe_message(entity, text, parse_mode='html', reply_to=None, add_signature=True):
-    """دالة مساعدة لإرسال الرسائل مع إضافة توقيع السكربت تلقائياً لرسائل الإشعارات والتقارير"""
     if not entity:
         print("⚠️ لم يتم تحديد المستلم للإرسال.")
         return False
@@ -377,18 +425,14 @@ async def send_safe_message(entity, text, parse_mode='html', reply_to=None, add_
     return False
 
 async def push_history_to_github_async(trigger_label="تعديل السجل", notify_empty=True, notify_entity=None):
-    """تنظيف، فرز، ورفع history.txt فورياً إلى GitHub مع إرسال إشعار تلغرام"""
     target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
-            # 1. التنظيف والفرز المحلي أولاً
             clean_and_sort_history()
 
-            # 2. إعداد بيانات المستخدم لـ Git
             subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
             subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
 
-            # 3. جلب النسخة البعيدة من GitHub ودمج المحتويين مع استبعاد أي روابط تم حذفها يدوياً
             subprocess.run(["git", "fetch", "origin", "main"], check=False)
             try:
                 remote_history = subprocess.check_output(
@@ -404,7 +448,6 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
             except Exception:
                 pass
 
-            # 4. حفظ التغييرات وعمل Commit
             subprocess.run(["git", "add", "history.txt"], check=True)
             commit_res = subprocess.run(
                 ["git", "commit", "-m", "🤖 تحديث فوري ومنظم لسجل الفيديوهات [skip ci]"],
@@ -418,7 +461,6 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
                     await send_safe_message(target_notify, f"ℹ️ <b>{trigger_label}:</b> لا توجد تغييرات جديدة لرفعها، السجل محدث سلفاً.")
                 return True
 
-            # 5. الرفع المباشر إلى GitHub
             push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
             if push_res.returncode == 0:
                 removed_history_ids.clear()
@@ -426,8 +468,7 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
                 await send_safe_message(target_notify, f"✅ <b>[{trigger_label}]</b> تم تعديل ورفع سجل <code>history.txt</code> بنجاح إلى GitHub!")
                 return True
             else:
-                # محاولة احتياطية بإجبار الدمج في حال وجود تعارض بسيط
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "-X", "ours"], check=False)
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
                 push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
                 if push_retry.returncode == 0:
                     removed_history_ids.clear()
@@ -443,7 +484,6 @@ async def push_history_to_github_async(trigger_label="تعديل السجل", no
             return False
 
 async def push_channels_to_github_async(trigger_label="تحديث القنوات", notify_entity=None):
-    """دمج ورفع channels.txt فورياً إلى GitHub بعد إضافة أو حذف قناة"""
     target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
@@ -468,7 +508,7 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
                         continue
                     if cid not in seen_ids:
                         seen_ids.add(cid)
-                        merged_lines.append(line)
+                        merged_lines.append(format_new_channel_line(cid) if cid.startswith('UC') else line)
 
                 for line in local_lines:
                     cid = extract_channel_id_from_line(line)
@@ -476,7 +516,7 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
                         continue
                     if cid not in seen_ids:
                         seen_ids.add(cid)
-                        merged_lines.append(line)
+                        merged_lines.append(format_new_channel_line(cid) if cid.startswith('UC') else line)
 
                 write_channels_file(merged_lines)
             except Exception:
@@ -498,7 +538,7 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
                 print(f"🚀 [{trigger_label}] تم رفع تحديث channels.txt بنجاح إلى GitHub!")
                 return True
             else:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "-X", "ours"], check=False)
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
                 push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
                 if push_retry.returncode == 0:
                     pending_removed_channel_ids.clear()
@@ -513,7 +553,6 @@ async def push_channels_to_github_async(trigger_label="تحديث القنوات
             return False
 
 async def push_archive_queue_to_github_async(trigger_label="تحديث طابور الأرشفة", notify_entity=None):
-    """دمج ورفع archive_queue.txt فورياً إلى GitHub بعد إضافة/إلغاء/اكتمال أرشفة قناة"""
     target_notify = notify_entity if notify_entity is not None else second_account
     async with git_push_lock:
         try:
@@ -568,7 +607,7 @@ async def push_archive_queue_to_github_async(trigger_label="تحديث طابو�
                 print(f"🚀 [{trigger_label}] تم رفع تحديث {ARCHIVE_QUEUE_FILE} بنجاح إلى GitHub!")
                 return True
             else:
-                subprocess.run(["git", "pull", "origin", "main", "--rebase", "-X", "ours"], check=False)
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
                 push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
                 if push_retry.returncode == 0:
                     pending_removed_archive_ids.clear()
@@ -582,23 +621,134 @@ async def push_archive_queue_to_github_async(trigger_label="تحديث طابو�
             await send_safe_message(target_notify, err_msg)
             return False
 
+async def push_auto_archive_state_to_github_async():
+    """رفع ملف حالة صفحات الأرشفة التلقائية auto_archive_state.json إلى GitHub"""
+    async with git_push_lock:
+        try:
+            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
+            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+
+            subprocess.run(["git", "add", AUTO_ARCHIVE_STATE_FILE], check=True)
+            commit_res = subprocess.run(
+                ["git", "commit", "-m", f"🤖 تحديث حالة صفحات القنوات الصغيرة {AUTO_ARCHIVE_STATE_FILE} [skip ci]"],
+                capture_output=True, text=True
+            )
+            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
+                return True
+
+            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            if push_res.returncode != 0:
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
+                subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            return True
+        except Exception as e:
+            print(f"⚠️ تعذر رفع {AUTO_ARCHIVE_STATE_FILE}: {e}")
+            return False
+
+async def push_auto_archived_to_github_async():
+    """دمج ورفع سجل القنوات المكتملة أرشفتها auto_archived.txt إلى GitHub"""
+    async with git_push_lock:
+        try:
+            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
+            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+
+            subprocess.run(["git", "fetch", "origin", "main"], check=False)
+            local_ids = read_auto_archived_file()
+            try:
+                remote_raw = subprocess.check_output(
+                    ["git", "show", f"origin/main:{AUTO_ARCHIVED_FILE}"],
+                    stderr=subprocess.DEVNULL, text=True
+                )
+                remote_ids = {extract_channel_id_from_line(l) for l in remote_raw.splitlines() if l.strip()}
+            except Exception:
+                remote_ids = set()
+
+            write_auto_archived_file(remote_ids.union(local_ids))
+            subprocess.run(["git", "add", AUTO_ARCHIVED_FILE], check=True)
+            commit_res = subprocess.run(
+                ["git", "commit", "-m", f"🤖 تحديث سجل القنوات المؤرشفة {AUTO_ARCHIVED_FILE} [skip ci]"],
+                capture_output=True, text=True
+            )
+            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
+                return True
+
+            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            if push_res.returncode != 0:
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
+                subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            return True
+        except Exception as e:
+            print(f"⚠️ تعذر رفع {AUTO_ARCHIVED_FILE}: {e}")
+            return False
+
+async def push_quota_to_github_async():
+    """دمج ورفع استهلاك نقاط YouTube API اليومي (quota_usage.json) إلى GitHub وإرجاع الإجمالي اليومي"""
+    today = get_youtube_quota_date_str()
+    delta = quota_state["unsynced_delta"]
+    async with git_push_lock:
+        try:
+            subprocess.run(["git", "config", "user.email", "actions@github.com"], check=True)
+            subprocess.run(["git", "config", "user.name", "GitHub Actions"], check=True)
+
+            subprocess.run(["git", "fetch", "origin", "main"], check=False)
+            remote_used = 0
+            try:
+                remote_raw = subprocess.check_output(
+                    ["git", "show", f"origin/main:{QUOTA_FILE}"],
+                    stderr=subprocess.DEVNULL, text=True
+                )
+                remote_data = json.loads(remote_raw)
+                if remote_data.get("date") == today:
+                    remote_used = int(remote_data.get("used", 0))
+            except Exception:
+                local_data = read_quota_file()
+                remote_used = local_data.get("used", 0)
+
+            new_total_used = remote_used + delta
+            write_quota_file(today, new_total_used)
+
+            subprocess.run(["git", "add", QUOTA_FILE], check=True)
+            commit_res = subprocess.run(
+                ["git", "commit", "-m", f"🤖 تحديث استهلاك نقاط API ({new_total_used}/{DAILY_QUOTA_LIMIT}) [skip ci]"],
+                capture_output=True, text=True
+            )
+            if "nothing to commit" in commit_res.stdout or "nothing to commit" in commit_res.stderr:
+                quota_state["unsynced_delta"] = 0
+                return new_total_used
+
+            push_res = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+            if push_res.returncode == 0:
+                quota_state["unsynced_delta"] = 0
+                return new_total_used
+            else:
+                subprocess.run(["git", "pull", "origin", "main", "--rebase", "--autostash", "-X", "ours"], check=False)
+                push_retry = subprocess.run(["git", "push", "origin", "HEAD:main"], capture_output=True, text=True)
+                if push_retry.returncode == 0:
+                    quota_state["unsynced_delta"] = 0
+                return new_total_used
+        except Exception as e:
+            print(f"⚠️ تعذر رفع {QUOTA_FILE}: {e}")
+            local_data = read_quota_file()
+            return local_data.get("used", 0) + delta
+
 async def main():
     await client.start()
 
     script_start_time = time.time()
     MAX_RUN_TIME = 18000  # 5 ساعات
     AUTO_PUSH_INTERVAL = 25  # عدد الفيديوهات الجديدة قبل كل رفع تلقائي دوري
-    BUTTON_CONFIRM_TIMEOUT = 60  # مهلة تأكيد استجابة البوت بعد ضغط زر الجودة (بالثواني)
-    DOWNLOAD_PROBE_INTERVAL = 1200  # التحقق من استمرار التحميل كل 20 دقيقة بإرسال نفس الرابط
-    PROBE_RESPONSE_TIMEOUT = 120  # مهلة انتظار رد البوت على رسالة التحقق (بالثواني)
-    MAX_PROBE_RESTARTS = 3  # أقصى عدد مرات لإعادة البدء إذا نسي البوت التحميل
+    BUTTON_CONFIRM_TIMEOUT = 60
+    DOWNLOAD_PROBE_INTERVAL = 1200
+    PROBE_RESPONSE_TIMEOUT = 120
+    MAX_PROBE_RESTARTS = 3
 
-    # إعدادات الأرشفة بالتقسيط (تعمل بعد الانتهاء من كل الفيديوهات الجديدة في channels.txt)
-    ARCHIVE_BATCH_PER_CHANNEL = 10  # عدد الفيديوهات القديمة التي تُؤرشف من كل قناة في الدورة الواحدة
-    ARCHIVE_MAX_TOTAL_PER_RUN = 50  # السقف الإجمالي لفيديوهات الأرشفة القديمة في الدورة الواحدة
-    MAX_ARCHIVE_PAGES_PER_CHANNEL = 200  # سقف أمان لعدد الصفحات (حتى 10,000 فيديو للقناة)
+    # إعدادات الأرشفة:
+    # 1) الأرشفة اليدوية (ارشفة قناة): تحمّل القناة بالكامل بدون تقسيط (حتى 200 صفحة = 10,000 فيديو)
+    # 2) القنوات الصغيرة (≤ 250 فيديو): صفحة واحدة إضافية فقط لكل دورة (نقطة API واحدة)
+    AUTO_ARCHIVE_MAX_VIDEOS = 250
+    MAX_ARCHIVE_PAGES_PER_CHANNEL = 200
 
-    print("🚀 بدء التشغيل بدعم الأحداث الفورية (Events) والأرشفة بالتقسيط والرفع المباشر لـ GitHub...")
+    print("🚀 بدء التشغيل بدعم الأحداث الفورية والأرشفة الكاملة (يدوياً) + صفحة/دورة للقنوات الصغيرة...")
 
     if not youtube_api_key or not target_bot or not second_account:
         print("❌ خطأ حرج: لم يتم العثور على بعض المتغيرات السرية في البيئة!")
@@ -608,7 +758,6 @@ async def main():
         print("❌ خطأ حرج: ملف channels.txt غير موجود!")
         return
 
-    # حلّ كيانات المحادثات مسبقاً لضمان مطابقة الأحداث بدقة (الحساب الأول + الحساب الثاني)
     try:
         target_bot_chat = await client.get_entity(target_bot)
     except Exception:
@@ -626,12 +775,29 @@ async def main():
     if me_chat and getattr(me_chat, 'id', None) != second_id:
         command_chats.append(me_chat)
 
-    # تنظيف وتنسيق السجل الحالي عند بدء التشغيل
     downloaded = clean_and_sort_history()
     channels = read_channels_file()
 
+    # تحويل أي روابط قديمة (feeds/videos.xml) في channels.txt تلقائياً إلى الصيغة الجديدة
+    normalized_channels = []
+    channels_migrated = False
+    for line in channels:
+        cid = extract_channel_id_from_line(line)
+        new_line = format_new_channel_line(cid) if cid.startswith('UC') else line
+        if new_line != line:
+            channels_migrated = True
+        normalized_channels.append(new_line)
+    if channels_migrated:
+        channels = normalized_channels
+        write_channels_file(channels)
+        await push_channels_to_github_async(trigger_label="توحيد صيغة روابط القنوات")
+
+    auto_archived_set = read_auto_archived_file()
+    auto_archive_state = read_auto_archive_state()
+
     new_videos_found = 0
-    archived_videos_found = 0
+    manual_archived_videos_found = 0
+    small_archived_videos_found = 0
     MAX_VIDEOS_PER_RUN = 1000
     push_state = {"videos_since_last_push": 0}
 
@@ -639,15 +805,19 @@ async def main():
     failed_channels = 0
     failed_channels_list = []
     completed_archive_channels = []
+    auto_queued_small_channels = []
     archive_queue_dirty = False
+    auto_archive_state_dirty = False
+    auto_archived_dirty = False
 
     report_items = []
     time_limit_reached = False
     quota_exceeded = False
     quota_stopped_at = ""
 
-    # 🎛️ معالج موحّد لتنفيذ الأوامر (من الحساب الأول في الرسائل المحفوظة أو محادثة الحساب الثاني، ومن الحساب الثاني)
+    # 🎛️ معالج موحّد لتنفيذ الأوامر
     async def process_command_message(msg_text, msg_id, reply_target, is_startup=False):
+        nonlocal auto_archive_state_dirty
         history_changed = False
         channels_changed = False
         archive_changed = False
@@ -693,20 +863,27 @@ async def main():
                         unresolved.append(raw_item)
                     continue
 
-                matched_lines = [l for l in current_archive if extract_channel_id_from_line(l) == cid]
-                if not matched_lines:
+                in_manual = any(extract_channel_id_from_line(l) == cid for l in current_archive)
+                in_auto = cid in auto_archive_state
+                if not in_manual and not in_auto:
                     not_found.append((cid, title))
                     continue
 
-                current_archive = [l for l in current_archive if extract_channel_id_from_line(l) != cid]
-                pending_removed_archive_ids.add(cid)
+                if in_manual:
+                    current_archive = [l for l in current_archive if extract_channel_id_from_line(l) != cid]
+                    pending_removed_archive_ids.add(cid)
+                    archive_changed = True
+                if in_auto:
+                    auto_archive_state.pop(cid, None)
+                    write_auto_archive_state(auto_archive_state)
+                    auto_archive_state_dirty = True
+
                 session_removed_archive_ids.add(cid)
                 removed_items.append((cid, title))
 
-            if removed_items:
+            if archive_changed:
                 write_archive_queue_file(current_archive)
-                archive_changed = True
-                print(f"🛑 [إلغاء أرشفة] تمت إزالة {len(removed_items)} قناة من {ARCHIVE_QUEUE_FILE}.")
+                print(f"🛑 [إلغاء أرشفة] تمت إزالة {len(removed_items)} قناة من الأرشفة.")
                 if not is_startup:
                     await push_archive_queue_to_github_async(trigger_label="إلغاء أرشفة قناة", notify_entity=reply_target)
 
@@ -716,10 +893,10 @@ async def main():
                     f"• {title + ' — ' if title else ''}{('https://www.youtube.com/channel/' + cid) if cid.startswith('UC') else f'<code>{cid}</code>'}"
                     for cid, title in removed_items
                 )
-                parts.append(f"🛑 <b>تمت إزالة {len(removed_items)} قناة من طابور الأرشفة بنجاح:</b>\n{rm_txt}")
+                parts.append(f"🛑 <b>تمت إزالة {len(removed_items)} قناة من الأرشفة بنجاح:</b>\n{rm_txt}")
             if not_found:
                 nf_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in not_found)
-                parts.append(f"ℹ️ <b>قنوات غير موجودة أصلاً في طابور الأرشفة:</b>\n{nf_txt}")
+                parts.append(f"ℹ️ <b>قنوات غير موجودة أصلاً في الأرشفة:</b>\n{nf_txt}")
             if unresolved:
                 un_txt = "\n".join(f"• <code>{u}</code>" for u in unresolved)
                 parts.append(f"⚠️ <b>تعذر استخراج معرّف القناة من:</b>\n{un_txt}")
@@ -727,7 +904,7 @@ async def main():
             await send_safe_message(reply_target, "\n\n".join(parts), reply_to=msg_id)
             return history_changed, channels_changed, archive_changed
 
-        # 📦 أمر أرشفة قناة بالكامل بالتقسيط
+        # 📦 أمر أرشفة قناة بالكامل بدون تقسيط
         if is_archive_channel_command(msg_text):
             raw_inputs = extract_channel_inputs(msg_text)
             if not raw_inputs:
@@ -759,6 +936,11 @@ async def main():
                 existing_archive_ids.add(cid)
                 pending_removed_archive_ids.discard(cid)
                 session_removed_archive_ids.discard(cid)
+                # إذا كانت في طابور القنوات الصغيرة، نزيلها منه لأن الأرشفة اليدوية ستؤرشفها بالكامل
+                if cid in auto_archive_state:
+                    auto_archive_state.pop(cid, None)
+                    write_auto_archive_state(auto_archive_state)
+                    auto_archive_state_dirty = True
                 added_items.append((cid, title))
 
             if added_items:
@@ -766,7 +948,7 @@ async def main():
                 archive_changed = True
                 print(f"📦 [أرشفة قناة] تمت إضافة {len(added_items)} قناة إلى {ARCHIVE_QUEUE_FILE}.")
                 if not is_startup:
-                    await push_archive_queue_to_github_async(trigger_label="إضافة لقائمة الأرشفة", notify_entity=reply_target)
+                    await push_archive_queue_to_github_async(trigger_label="إضافة للأرشفة الكاملة", notify_entity=reply_target)
 
             parts = []
             if added_items:
@@ -775,8 +957,8 @@ async def main():
                     for cid, title in added_items
                 )
                 parts.append(
-                    f"📦 <b>تمت إضافة {len(added_items)} قناة إلى طابور الأرشفة بالتقسيط:</b>\n{lines_txt}\n\n"
-                    f"⏳ سيتم أرشفة <code>{ARCHIVE_BATCH_PER_CHANNEL}</code> فيديوهات قديمة منها في كل دورة بعد الانتهاء من كل الفيديوهات الجديدة، وتُزال تلقائياً فور اكتمالها."
+                    f"📦 <b>تمت إضافة {len(added_items)} قناة للأرشفة الكاملة (بدون تقسيط):</b>\n{lines_txt}\n\n"
+                    f"⚡ سيتم تحميل جميع فيديوهاتها المتبقية دفعة واحدة بعد الانتهاء من فحص الفيديوهات الجديدة."
                 )
             if already_queued:
                 ex_txt = "\n".join(f"• {title + ' — ' if title else ''}https://www.youtube.com/channel/{cid}" for cid, title in already_queued)
@@ -866,7 +1048,6 @@ async def main():
             for raw_item in raw_inputs:
                 cid, title = await resolve_channel_id_async(raw_item, youtube_api_key)
                 if not cid:
-                    # محاولة مطابقة نصية مباشرة كخيار أخير
                     if raw_item in current_lines:
                         current_lines = [l for l in current_lines if l != raw_item]
                         pending_removed_channel_ids.add(raw_item)
@@ -1011,7 +1192,7 @@ async def main():
 
         return history_changed, channels_changed, archive_changed
 
-    # 🔍 فحص الأوامر المرسلة بعد آخر تقرير فقط (في محادثة الحساب الثاني والرسائل المحفوظة للحساب الأول)
+    # 🔍 فحص الأوامر المرسلة بعد آخر تقرير فقط
     try:
         startup_history_dirty = False
         startup_channels_dirty = False
@@ -1073,7 +1254,21 @@ async def main():
     except Exception as startup_cmd_err:
         print(f"⚠️ تنبيه أثناء فحص الأوامر عند البدء: {startup_cmd_err}")
 
-    # 🔘 استقبال الأوامر الفورية من الحساب الأول والثاني معاً (مع تجاهل أي رسالة تحمل توقيع السكربت)
+    # 📋 إرسال قائمة الأوامر المتاحة عند بدء التشغيل
+    startup_commands_msg = (
+        "🚀 <b>بدأت الدورة الجديدة بنجاح!</b>\n\n"
+        "📋 <b>الأوامر المتاحة (تعمل من الحساب الأول في الرسائل المحفوظة أو من محادثة الحساب الثاني):</b>\n"
+        "• <code>عدل التاريخ الان</code> — رفع وتحديث سجل <code>history.txt</code> إلى GitHub فوراً.\n"
+        "• <code>اضافة قناة</code> + رابط/يوزر — إضافة قناة أو أكثر إلى <code>channels.txt</code>.\n"
+        "• <code>حذف قناة</code> + رابط/يوزر — حذف قناة أو أكثر من <code>channels.txt</code>.\n"
+        "• <code>ارشفة قناة</code> + رابط/يوزر — أرشفة قناة بالكامل في دورة واحدة بدون تقسيط (بعد الجديد).\n"
+        "• <code>الغاء ارشفة</code> + رابط/يوزر — إزالة قناة من الأرشفة وإيقافها.\n"
+        "• <code>تجاهل</code> + رابط/ID فيديو — استبعاد فيديو أو أكثر وإضافتها للسجل.\n"
+        "• <code>الغاء تجاهل</code> + رابط/ID فيديو — حذف فيديو من السجل لإعادة تحميله."
+    )
+    await send_safe_message(second_account, startup_commands_msg, parse_mode='html')
+
+    # 🔘 استقبال الأوامر الفورية
     async def handle_control_command(event):
         if event.message.id in script_sent_msg_ids or is_script_message(event.message):
             return
@@ -1088,7 +1283,7 @@ async def main():
         events.NewMessage(chats=command_chats)
     )
 
-    # 🔔 استقبال ردود البوت الفورية (الرسائل الجديدة + الرسائل المعدّلة) عبر الأحداث
+    # 🔔 استقبال ردود البوت الفورية
     active_queue_ref = {"queue": None}
 
     async def handle_bot_event(event):
@@ -1105,9 +1300,12 @@ async def main():
         events.MessageEdited(chats=target_bot_chat, incoming=True)
     )
 
-    # 🎬 دالة موحّدة لمعالجة وتحميل فيديو واحد (تُستخدم للفيديوهات الجديدة وفيديوهات الأرشفة)
-    async def download_single_video(entry, is_archive=False):
-        nonlocal new_videos_found, archived_videos_found, time_limit_reached
+    def total_videos_this_run():
+        return new_videos_found + manual_archived_videos_found + small_archived_videos_found
+
+    # 🎬 دالة موحّدة لمعالجة وتحميل فيديو واحد
+    async def download_single_video(entry, mode="new"):
+        nonlocal new_videos_found, manual_archived_videos_found, small_archived_videos_found, time_limit_reached
 
         v_id = entry['id']
         video_link = entry['link']
@@ -1115,19 +1313,36 @@ async def main():
         if v_id in downloaded:
             return "already_downloaded"
 
-        label_tag = "📦 [أرشفة]" if is_archive else "🔥 [فيديو جديد]"
+        if mode == "manual_archive":
+            label_tag = "📦 [أرشفة كاملة]"
+        elif mode == "small_archive":
+            label_tag = "🗂️ [أرشفة صغيرة]"
+        else:
+            label_tag = "🔥 [فيديو جديد]"
+
         print(f"{label_tag} معالجة: {entry['title']}")
 
         MAX_ATTEMPTS = 10
         video_done = False
         final_status = "failed"
 
+        def record_success():
+            nonlocal new_videos_found, manual_archived_videos_found, small_archived_videos_found
+            save_to_history(v_id)
+            downloaded.add(v_id)
+            if mode == "manual_archive":
+                manual_archived_videos_found += 1
+            elif mode == "small_archive":
+                small_archived_videos_found += 1
+            else:
+                new_videos_found += 1
+            push_state["videos_since_last_push"] += 1
+
         for attempt in range(1, MAX_ATTEMPTS + 1):
             if (time.time() - script_start_time) > MAX_RUN_TIME:
                 time_limit_reached = True
                 return "time_limit"
 
-            # تجهيز طابور الاستقبال قبل الإرسال حتى لا يضيع أي رد سريع من البوت
             bot_queue = asyncio.Queue()
             active_queue_ref["queue"] = bot_queue
 
@@ -1164,7 +1379,6 @@ async def main():
                 while True:
                     now_check = time.time()
 
-                    # 🛡️ شبكة الأمان لسقف الـ 5 ساعات (تعمل دائماً في كل حالات الانتظار)
                     active_timeout = MAX_RUN_TIME - (now_check - script_start_time)
                     timeout_reason = "max_run_time"
 
@@ -1261,7 +1475,6 @@ async def main():
 
                         msg_text = (message.text or getattr(message, 'caption', '') or "").strip()
 
-                        # ✅ تأكيد استجابة البوت بعد ضغط زر الجودة (حذف الأزرار أو تعديل الرسالة أو إرسال رسالة جديدة)
                         if button_confirm_waiting:
                             if message.id > button_msg_id or (message.id == button_msg_id and (not message.buttons or msg_text != button_msg_text)):
                                 button_confirm_waiting = False
@@ -1269,7 +1482,6 @@ async def main():
                                 last_activity_time = now
                                 print("✅ تم تأكيد استجابة البوت لضغط الزر، والانتظار مستمر حتى اكتمال التحميل...")
 
-                        # ⏳ تأكيد البوت أن الفيديو لا يزال قيد التنزيل (رداً على رسالة التحقق)
                         if "جاري تنزيل هذا الفيديو" in msg_text and "يرجى الانتظار" in msg_text:
                             if probe_waiting:
                                 probe_waiting = False
@@ -1279,7 +1491,6 @@ async def main():
                                 last_activity_time = now
                             continue
 
-                        # 🔄 في حال نسي البوت التحميل السابق وتجاوب مع رسالة التحقق كطلب جديد
                         if probe_waiting and message.id > probe_msg_id:
                             is_fresh_info = "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text
                             is_fresh_buttons = bool(message.buttons)
@@ -1304,45 +1515,24 @@ async def main():
                                 continue
                             info_waiting = False
 
-                        # 🟢 1. النجاح التام عند وصول حقوق البوت مع الفيديو
                         if "@botyoutubedownloadbot" in msg_text.lower():
-                            save_to_history(v_id)
-                            downloaded.add(v_id)
-                            if is_archive:
-                                archived_videos_found += 1
-                            else:
-                                new_videos_found += 1
-                            push_state["videos_since_last_push"] += 1
+                            record_success()
                             is_completed = True
                             video_done = True
                             final_status = "success"
                             print(f"✅ تم استلام الفيديو بنجاح ({downloaded_quality}): {entry['title']}")
                             break
 
-                        # 🟢 2. كشف البث المباشر (مطابقة دقيقة للإيموجي والنص بالحرف)
                         if "😐" in msg_text and "هذا البث المباشر على وشك أن يبدأ." in msg_text:
-                            save_to_history(v_id)
-                            downloaded.add(v_id)
-                            if is_archive:
-                                archived_videos_found += 1
-                            else:
-                                new_videos_found += 1
-                            push_state["videos_since_last_push"] += 1
+                            record_success()
                             is_completed = True
                             video_done = True
                             final_status = "success"
                             print(f"🟢 بث مباشر على وشك أن يبدأ (تم اعتباره ناجحاً ومكتملاً): {entry['title']}")
                             break
 
-                        # 🔴 3. استثناء رسالة الحجم الكبير جداً
                         if any(k in msg_text.lower() for k in ["حجمه كبير", "لا يمكن إرساله عبر التلغرام", "كبيرًا جدًا"]):
-                            save_to_history(v_id)
-                            downloaded.add(v_id)
-                            if is_archive:
-                                archived_videos_found += 1
-                            else:
-                                new_videos_found += 1
-                            push_state["videos_since_last_push"] += 1
+                            record_success()
                             is_completed = True
                             video_done = True
                             final_status = "success"
@@ -1350,7 +1540,6 @@ async def main():
                             print(f"⚠️ حجم كبير جداً (تم استبعاده مستقبلاً): {entry['title']}")
                             break
 
-                        # ⏳ 4. رسالة "الحصول على معلومات الفيديو، انتظر قليلاً."
                         if "الحصول على معلومات الفيديو، انتظر قليلاً." in msg_text:
                             if not info_waiting or message.id > info_msg_id:
                                 info_waiting = True
@@ -1359,7 +1548,6 @@ async def main():
                                 print("⏳ تم كشف رسالة 'الحصول على معلومات الفيديو، انتظر قليلاً.' -> تجميد ضغط الأزرار وبدء مؤقت الـ 5 دقائق...")
                             continue
 
-                        # 🔄 5. خطأ "لم أتمكن من الحصول على معلومات"
                         if "لم أتمكن من الحصول على معلومات" in msg_text:
                             if attempt < MAX_ATTEMPTS:
                                 print(f"⚠️ فشل جلب المعلومات (المحاولة {attempt}/{MAX_ATTEMPTS}). جاري إعادة الإرسال...")
@@ -1373,7 +1561,6 @@ async def main():
                                 print(f"❌ فشل نهائي دون حفظ في الأرشيف: {entry['title']}")
                                 break
 
-                        # 🔴 6. كشف الفشل بحضور الإيموجيات (😐 أو 😑) أو عبارات الخطأ
                         if '😐' in msg_text or '😑' in msg_text or "حدث خطأ، حاول تنزيل فيديو آخر أو استخدم البوت لاحقًا" in msg_text:
                             is_completed = True
                             video_done = True
@@ -1381,7 +1568,6 @@ async def main():
                             print(f"❌ فشل التحميل دون حفظ في الأرشيف: {entry['title']}")
                             break
 
-                        # 🔘 7. اختيار وضغط زر الجودة
                         if not button_clicked and message.buttons and not info_waiting:
                             detected_buttons = []
                             valid_resolutions = [144, 240, 360, 480, 576, 640, 720, 854, 1080, 1440, 2160, 4320]
@@ -1444,10 +1630,14 @@ async def main():
 
         return final_status
 
+    daily_quota_used = read_quota_file().get("used", 0)
+
     try:
         # ================= المرحلة الأولى: فحص الفيديوهات الجديدة لجميع القنوات (الأولوية القصوى) =================
+        manual_archive_ids_cache = {extract_channel_id_from_line(l) for l in read_archive_queue_file()}
+
         for idx, channel_line in enumerate(channels, 1):
-            if (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN or time_limit_reached or quota_exceeded:
+            if total_videos_this_run() >= MAX_VIDEOS_PER_RUN or time_limit_reached or quota_exceeded:
                 break
 
             channel_id = extract_channel_id_from_line(channel_line)
@@ -1458,18 +1648,32 @@ async def main():
 
             print(f"\n📡 [{idx}/{len(channels)}] جاري جلب أحدث 50 فيديو للقناة: {channel_id}")
 
-            if channel_id.startswith('UC'):
-                uploads_playlist_id = 'UU' + channel_id[2:]
-            else:
-                uploads_playlist_id = channel_id
-
+            uploads_playlist_id = ('UU' + channel_id[2:]) if channel_id.startswith('UC') else channel_id
             api_url = f"https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId={uploads_playlist_id}&maxResults=50&key={youtube_api_key}"
 
             try:
                 req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
                 loop = asyncio.get_running_loop()
+                add_quota_usage(1)
                 json_bytes = await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=15).read())
                 api_data = json.loads(json_bytes.decode('utf-8'))
+
+                # 🗂️ فحص تلقائي بـ 0 نقاط إضافية: إذا كانت القناة ≤ 250 فيديو ولها صفحة ثانية -> حفظ nextPageToken للمرحلة الثالثة
+                total_results = int(api_data.get('pageInfo', {}).get('totalResults', 0) or 0)
+                page2_token = api_data.get('nextPageToken')
+                if (
+                    page2_token
+                    and 50 < total_results <= AUTO_ARCHIVE_MAX_VIDEOS
+                    and channel_id not in auto_archived_set
+                    and channel_id not in manual_archive_ids_cache
+                    and channel_id not in auto_archive_state
+                    and channel_id not in session_removed_archive_ids
+                ):
+                    auto_archive_state[channel_id] = page2_token
+                    write_auto_archive_state(auto_archive_state)
+                    auto_archive_state_dirty = True
+                    auto_queued_small_channels.append((channel_id, total_results))
+                    print(f"🗂️ [أرشفة صغيرة] القناة {channel_id} ({total_results} فيديو ≤ {AUTO_ARCHIVE_MAX_VIDEOS}) -> ستُفتح صفحة إضافية واحدة لها في المرحلة الثالثة.")
 
                 entries = []
                 for item in api_data.get('items', []):
@@ -1507,43 +1711,36 @@ async def main():
 
             if not entries: continue
 
-            # المعالجة من الأحدث إلى الأقدم
             for entry in entries:
                 if (time.time() - script_start_time) > MAX_RUN_TIME:
                     time_limit_reached = True
                     break
 
-                if (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN:
+                if total_videos_this_run() >= MAX_VIDEOS_PER_RUN:
                     break
 
                 if entry['id'] in downloaded:
                     continue
 
-                await download_single_video(entry, is_archive=False)
+                await download_single_video(entry, mode="new")
 
                 if time_limit_reached:
                     break
 
                 await asyncio.sleep(2)
 
-        # ================= المرحلة الثانية: الأرشفة بالتقسيط للقنوات المطلوبة يدوياً =================
+        # ================= المرحلة الثانية: الأرشفة اليدوية الكاملة (بدون تقسيط) =================
         archive_queue = read_archive_queue_file()
         if (
             archive_queue
             and not time_limit_reached
             and not quota_exceeded
-            and (new_videos_found + archived_videos_found) < MAX_VIDEOS_PER_RUN
-            and archived_videos_found < ARCHIVE_MAX_TOTAL_PER_RUN
+            and total_videos_this_run() < MAX_VIDEOS_PER_RUN
         ):
-            print(f"\n📦 [مرحلة الأرشفة بالتقسيط] بدء معالجة {len(archive_queue)} قناة في طابور الأرشفة...")
+            print(f"\n📦 [مرحلة الأرشفة الكاملة] بدء أرشفة {len(archive_queue)} قناة بالكامل بدون تقسيط...")
 
             for a_idx, archive_line in enumerate(archive_queue, 1):
-                if (
-                    time_limit_reached
-                    or quota_exceeded
-                    or (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN
-                    or archived_videos_found >= ARCHIVE_MAX_TOTAL_PER_RUN
-                ):
+                if time_limit_reached or quota_exceeded or total_videos_this_run() >= MAX_VIDEOS_PER_RUN:
                     break
 
                 channel_id = extract_channel_id_from_line(archive_line)
@@ -1551,26 +1748,25 @@ async def main():
                     print(f"🛑 تم تخطي القناة الملغاة من الأرشفة أثناء التشغيل: {channel_id}")
                     continue
 
-                remaining_total_archive = min(
-                    ARCHIVE_MAX_TOTAL_PER_RUN - archived_videos_found,
-                    MAX_VIDEOS_PER_RUN - (new_videos_found + archived_videos_found)
-                )
-                remaining_for_channel = min(ARCHIVE_BATCH_PER_CHANNEL, remaining_total_archive)
-                if remaining_for_channel <= 0:
-                    break
-
-                print(f"\n📦 [أرشفة {a_idx}/{len(archive_queue)}] فحص صفحات القناة {channel_id} (حصة الدورة: {remaining_for_channel} فيديو)...")
+                print(f"\n📦 [أرشفة كاملة {a_idx}/{len(archive_queue)}] جاري أرشفة القناة {channel_id} بالكامل...")
 
                 uploads_playlist_id = ('UU' + channel_id[2:]) if channel_id.startswith('UC') else channel_id
-                batch_entries = []
-                batch_seen_ids = set()
                 next_page_token = None
                 seen_tokens = set()
                 pages_fetched = 0
                 reached_end = False
                 fetch_error = False
+                all_succeeded = True
 
                 while pages_fetched < MAX_ARCHIVE_PAGES_PER_CHANNEL:
+                    if (
+                        time_limit_reached
+                        or quota_exceeded
+                        or channel_id in session_removed_archive_ids
+                        or total_videos_this_run() >= MAX_VIDEOS_PER_RUN
+                    ):
+                        break
+
                     if (time.time() - script_start_time) > MAX_RUN_TIME:
                         time_limit_reached = True
                         break
@@ -1583,8 +1779,8 @@ async def main():
                         api_url += f"&pageToken={urllib.parse.quote(next_page_token, safe='')}"
 
                     try:
-                        req = urllib.request.Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
                         loop = asyncio.get_running_loop()
+                        add_quota_usage(1)
                         json_bytes = await loop.run_in_executor(None, lambda url=api_url: urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read())
                         api_data = json.loads(json_bytes.decode('utf-8'))
                         pages_fetched += 1
@@ -1597,46 +1793,50 @@ async def main():
 
                         if http_err.code == 403 and any(k in err_body for k in ("quotaExceeded", "dailyLimitExceeded")):
                             quota_exceeded = True
-                            quota_stopped_at = f"[أرشفة] {channel_id}"
+                            quota_stopped_at = f"[أرشفة كاملة] {channel_id}"
                             print(f"🛑 تم استنفاد حصة YouTube API اليومية أثناء أرشفة القناة {channel_id}. إيقاف فوري!")
                             break
 
                         print(f"❌ خطأ HTTP أثناء أرشفة القناة ({channel_id}): {http_err}")
-                        failed_channels_list.append(f"• <b>[أرشفة]</b> {format_channel_link(archive_line, channel_id)}\n  ↳ السبب: <code>{http_err}</code>")
+                        failed_channels_list.append(f"• <b>[أرشفة كاملة]</b> {format_channel_link(archive_line, channel_id)}\n  ↳ السبب: <code>{http_err}</code>")
                         fetch_error = True
                         break
                     except Exception as api_error:
                         print(f"❌ خطأ أثناء أرشفة القناة ({channel_id}): {api_error}")
-                        failed_channels_list.append(f"• <b>[أرشفة]</b> {format_channel_link(archive_line, channel_id)}\n  ↳ السبب: <code>{api_error}</code>")
+                        failed_channels_list.append(f"• <b>[أرشفة كاملة]</b> {format_channel_link(archive_line, channel_id)}\n  ↳ السبب: <code>{api_error}</code>")
                         fetch_error = True
                         break
 
                     items = api_data.get('items', [])
-                    cutoff_mid_page = False
                     for item in items:
+                        if (
+                            time_limit_reached
+                            or channel_id in session_removed_archive_ids
+                            or total_videos_this_run() >= MAX_VIDEOS_PER_RUN
+                        ):
+                            break
+
                         snippet = item.get('snippet', {})
                         video_id = snippet.get('resourceId', {}).get('videoId')
                         title = snippet.get('title', 'محتوى بدون عنوان')
-                        if video_id and video_id not in downloaded and video_id not in batch_seen_ids:
-                            if len(batch_entries) >= remaining_for_channel:
-                                cutoff_mid_page = True
-                                break
-                            batch_seen_ids.add(video_id)
-                            batch_entries.append({
-                                'title': title,
-                                'id': video_id,
-                                'link': f"https://www.youtube.com/watch?v={video_id}"
-                            })
+                        if not video_id or video_id in downloaded:
+                            continue
 
-                    if cutoff_mid_page:
+                        entry = {'title': title, 'id': video_id, 'link': f"https://www.youtube.com/watch?v={video_id}"}
+                        res = await download_single_video(entry, mode="manual_archive")
+                        if res not in ("success", "already_downloaded"):
+                            all_succeeded = False
+
+                        if time_limit_reached:
+                            break
+                        await asyncio.sleep(2)
+
+                    if time_limit_reached or channel_id in session_removed_archive_ids or total_videos_this_run() >= MAX_VIDEOS_PER_RUN:
                         break
 
                     next_page_token = api_data.get('nextPageToken')
                     if not next_page_token:
                         reached_end = True
-                        break
-
-                    if len(batch_entries) >= remaining_for_channel:
                         break
 
                     if next_page_token in seen_tokens:
@@ -1648,55 +1848,133 @@ async def main():
                 if fetch_error:
                     continue
 
-                if not batch_entries:
-                    if reached_end:
-                        current_archive = [l for l in read_archive_queue_file() if extract_channel_id_from_line(l) != channel_id]
-                        write_archive_queue_file(current_archive)
-                        pending_removed_archive_ids.add(channel_id)
-                        completed_archive_channels.append(channel_id)
-                        archive_queue_dirty = True
-                        print(f"🏁 [أرشفة] اكتملت أرشفة القناة بالكامل وتمت إزالتها من الطابور: {channel_id}")
-                    continue
-
-                print(f"📦 [أرشفة] تم تجهيز {len(batch_entries)} فيديو قديم من القناة {channel_id} (بعد فحص {pages_fetched} صفحة).")
-                all_batch_succeeded = True
-                processed_in_batch = 0
-
-                for entry in batch_entries:
-                    if (
-                        time_limit_reached
-                        or channel_id in session_removed_archive_ids
-                        or (new_videos_found + archived_videos_found) >= MAX_VIDEOS_PER_RUN
-                        or archived_videos_found >= ARCHIVE_MAX_TOTAL_PER_RUN
-                    ):
-                        break
-
-                    res = await download_single_video(entry, is_archive=True)
-                    processed_in_batch += 1
-                    if res not in ("success", "already_downloaded"):
-                        all_batch_succeeded = False
-
-                    if time_limit_reached:
-                        break
-
-                    await asyncio.sleep(2)
-
-                if (
-                    reached_end
-                    and all_batch_succeeded
-                    and processed_in_batch == len(batch_entries)
-                    and not time_limit_reached
-                    and channel_id not in session_removed_archive_ids
-                ):
+                if reached_end and all_succeeded and channel_id not in session_removed_archive_ids:
                     current_archive = [l for l in read_archive_queue_file() if extract_channel_id_from_line(l) != channel_id]
                     write_archive_queue_file(current_archive)
                     pending_removed_archive_ids.add(channel_id)
+                    auto_archived_set.add(channel_id)
+                    write_auto_archived_file(auto_archived_set)
+                    if channel_id in auto_archive_state:
+                        auto_archive_state.pop(channel_id, None)
+                        write_auto_archive_state(auto_archive_state)
+                        auto_archive_state_dirty = True
                     completed_archive_channels.append(channel_id)
                     archive_queue_dirty = True
-                    print(f"🏁 [أرشفة] اكتملت أرشفة القناة بالكامل وتمت إزالتها من الطابور: {channel_id}")
+                    auto_archived_dirty = True
+                    print(f"🏁 [أرشفة كاملة] اكتملت أرشفة القناة بالكامل وتمت إزالتها من الطابور: {channel_id}")
+
+        # ================= المرحلة الثالثة: القنوات الصغيرة (≤ 250 فيديو) — صفحة واحدة إضافية فقط لكل دورة (1 نقطة API) =================
+        small_channels_items = list(auto_archive_state.items())
+        if (
+            small_channels_items
+            and not time_limit_reached
+            and not quota_exceeded
+            and total_videos_this_run() < MAX_VIDEOS_PER_RUN
+        ):
+            print(f"\n🗂️ [مرحلة القنوات الصغيرة] معالجة صفحة واحدة إضافية (1 نقطة API) لـ {len(small_channels_items)} قناة صغيرة...")
+
+            for s_idx, (channel_id, page_token) in enumerate(small_channels_items, 1):
+                if time_limit_reached or quota_exceeded or total_videos_this_run() >= MAX_VIDEOS_PER_RUN:
+                    break
+
+                if (
+                    channel_id in auto_archived_set
+                    or channel_id in session_removed_archive_ids
+                    or channel_id in session_removed_channel_ids
+                ):
+                    auto_archive_state.pop(channel_id, None)
+                    write_auto_archive_state(auto_archive_state)
+                    auto_archive_state_dirty = True
+                    continue
+
+                if not page_token:
+                    auto_archive_state.pop(channel_id, None)
+                    write_auto_archive_state(auto_archive_state)
+                    auto_archive_state_dirty = True
+                    continue
+
+                print(f"\n🗂️ [قناة صغيرة {s_idx}/{len(small_channels_items)}] جلب صفحة إضافية واحدة للقناة: {channel_id}")
+                uploads_playlist_id = ('UU' + channel_id[2:]) if channel_id.startswith('UC') else channel_id
+                api_url = (
+                    f"https://www.googleapis.com/youtube/v3/playlistItems"
+                    f"?part=snippet&playlistId={uploads_playlist_id}&maxResults=50"
+                    f"&pageToken={urllib.parse.quote(page_token, safe='')}&key={youtube_api_key}"
+                )
+
+                try:
+                    loop = asyncio.get_running_loop()
+                    add_quota_usage(1)
+                    json_bytes = await loop.run_in_executor(None, lambda url=api_url: urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15).read())
+                    api_data = json.loads(json_bytes.decode('utf-8'))
+                except urllib.error.HTTPError as http_err:
+                    err_body = ""
+                    try:
+                        err_body = http_err.read().decode('utf-8', errors='ignore')
+                    except Exception:
+                        pass
+
+                    if http_err.code == 403 and any(k in err_body for k in ("quotaExceeded", "dailyLimitExceeded")):
+                        quota_exceeded = True
+                        quota_stopped_at = f"[قناة صغيرة] {channel_id}"
+                        print(f"🛑 تم استنفاد حصة YouTube API اليومية أثناء معالجة القناة الصغيرة {channel_id}. إيقاف فوري!")
+                        break
+
+                    print(f"❌ خطأ HTTP في الصفحة الإضافية للقناة الصغيرة ({channel_id}): {http_err}")
+                    continue
+                except Exception as api_error:
+                    print(f"❌ خطأ في الصفحة الإضافية للقناة الصغيرة ({channel_id}): {api_error}")
+                    continue
+
+                items = api_data.get('items', [])
+                next_token_after = api_data.get('nextPageToken')
+                page_all_succeeded = True
+                page_interrupted = False
+
+                for item in items:
+                    if (
+                        time_limit_reached
+                        or channel_id in session_removed_archive_ids
+                        or total_videos_this_run() >= MAX_VIDEOS_PER_RUN
+                    ):
+                        page_interrupted = True
+                        break
+
+                    snippet = item.get('snippet', {})
+                    video_id = snippet.get('resourceId', {}).get('videoId')
+                    title = snippet.get('title', 'محتوى بدون عنوان')
+                    if not video_id or video_id in downloaded:
+                        continue
+
+                    entry = {'title': title, 'id': video_id, 'link': f"https://www.youtube.com/watch?v={video_id}"}
+                    res = await download_single_video(entry, mode="small_archive")
+                    if res not in ("success", "already_downloaded"):
+                        page_all_succeeded = False
+
+                    if time_limit_reached:
+                        page_interrupted = True
+                        break
+                    await asyncio.sleep(2)
+
+                # تحديث مؤشر الصفحة فقط إذا اكتملت معالجة الصفحة الحالية دون انقطاع
+                if not page_interrupted and channel_id not in session_removed_archive_ids:
+                    if next_token_after:
+                        auto_archive_state[channel_id] = next_token_after
+                        write_auto_archive_state(auto_archive_state)
+                        auto_archive_state_dirty = True
+                        print(f"➡️ [قناة صغيرة] تم حفظ الصفحة التالية للقناة {channel_id} للدورة القادمة.")
+                    else:
+                        if page_all_succeeded:
+                            auto_archive_state.pop(channel_id, None)
+                            write_auto_archive_state(auto_archive_state)
+                            auto_archived_set.add(channel_id)
+                            write_auto_archived_file(auto_archived_set)
+                            completed_archive_channels.append(channel_id)
+                            auto_archive_state_dirty = True
+                            auto_archived_dirty = True
+                            print(f"🏁 [قناة صغيرة] اكتملت أرشفة القناة بالكامل: {channel_id}")
 
     finally:
-        # ☁️ حفظ ختامي مضمون حتى عند انتهاء الوقت أو نفاد الحصة أو حدوث خطأ مفاجئ
+        # ☁️ حفظ ختامي مضمون
         print("☁️ [حفظ ختامي] جاري التأكد من رفع آخر نسخة من history.txt إلى GitHub...")
         pushed = await push_history_to_github_async(trigger_label="رفع ختامي تلقائي", notify_empty=False)
         if pushed:
@@ -1706,6 +1984,17 @@ async def main():
             print(f"☁️ [حفظ ختامي] جاري رفع تحديث طابور الأرشفة {ARCHIVE_QUEUE_FILE} إلى GitHub...")
             await push_archive_queue_to_github_async(trigger_label="تحديث طابور الأرشفة (ختامي)")
 
+        if auto_archive_state_dirty:
+            print(f"☁️ [حفظ ختامي] جاري رفع حالة صفحات القنوات الصغيرة {AUTO_ARCHIVE_STATE_FILE} إلى GitHub...")
+            await push_auto_archive_state_to_github_async()
+
+        if auto_archived_dirty:
+            print(f"☁️ [حفظ ختامي] جاري رفع سجل القنوات المؤرشفة {AUTO_ARCHIVED_FILE} إلى GitHub...")
+            await push_auto_archived_to_github_async()
+
+        print(f"☁️ [حفظ ختامي] جاري تحديث ورفع استهلاك نقاط API ({QUOTA_FILE}) إلى GitHub...")
+        daily_quota_used = await push_quota_to_github_async()
+
     # 📊 صياغة وإرسال التقرير الإحصائي الشامل
     if quota_exceeded:
         status_msg = "🛑 تم التوقف مبكراً بسبب نفاد حصة YouTube API اليومية"
@@ -1714,20 +2003,35 @@ async def main():
     else:
         status_msg = "بنجاح كامل"
 
-    remaining_archive_count = len(read_archive_queue_file())
+    remaining_manual_archive = len(read_archive_queue_file())
+    remaining_small_archive = len(read_auto_archive_state())
+    remaining_quota = max(0, DAILY_QUOTA_LIMIT - daily_quota_used)
 
     detailed_summary = (
         f"📊 <b>تقرير تفصيلي لإنهاء الدورة ({status_msg}):</b>\n\n"
         f"📋 إجمالي القنوات في القائمة: <code>{len(channels)}</code>\n"
         f"✅ قنوات تم فحصها بنجاح تام: <code>{successful_channels}</code>\n"
         f"❌ قنوات فشلت (روابط خاطئة أو مشاكل ID): <code>{failed_channels}</code>\n"
-        f"🔥 فيديوهات جديدة تم إرسالها ومعالجتها: <code>{new_videos_found}</code>"
+        f"🔥 فيديوهات جديدة تم إرسالها ومعالجتها: <code>{new_videos_found}</code>\n"
+        f"📈 استهلاك API في هذه الدورة: <code>{quota_state['session_total']}</code> نقطة\n"
+        f"📊 إجمالي استهلاك اليوم: <code>{daily_quota_used} / {DAILY_QUOTA_LIMIT}</code>\n"
+        f"🔋 المتبقي التقريبي اليوم: <code>{remaining_quota}</code> نقطة"
     )
-    if archived_videos_found > 0 or completed_archive_channels or remaining_archive_count > 0:
+    if (
+        manual_archived_videos_found > 0
+        or small_archived_videos_found > 0
+        or completed_archive_channels
+        or remaining_manual_archive > 0
+        or remaining_small_archive > 0
+        or auto_queued_small_channels
+    ):
         detailed_summary += (
-            f"\n📦 فيديوهات قديمة تم أرشفتها بالتقسيط: <code>{archived_videos_found}</code>"
-            f"\n⏳ قنوات متبقية في طابور الأرشفة: <code>{remaining_archive_count}</code>"
+            f"\n📦 فيديوهات أرشفة يدوية كاملة: <code>{manual_archived_videos_found}</code>"
+            f"\n🗂️ فيديوهات قنوات صغيرة (صفحة/دورة): <code>{small_archived_videos_found}</code>"
+            f"\n⏳ متبقي في طابور الأرشفة اليدوية: <code>{remaining_manual_archive}</code> | القنوات الصغيرة: <code>{remaining_small_archive}</code>"
         )
+        if auto_queued_small_channels:
+            detailed_summary += f"\n✨ قنوات صغيرة جديدة (≤ {AUTO_ARCHIVE_MAX_VIDEOS} فيديو) أُضيفت للأرشفة: <code>{len(auto_queued_small_channels)}</code>"
         if completed_archive_channels:
             done_links = "\n".join(f"• https://www.youtube.com/channel/{cid}" for cid in completed_archive_channels)
             detailed_summary += f"\n🏁 <b>قنوات اكتملت أرشفتها بالكامل ({len(completed_archive_channels)}):</b>\n{done_links}"
